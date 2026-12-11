@@ -48,7 +48,7 @@ function Invoke-SafeProbe {
         $sw.Stop()
         $msg = $_.Exception.Message
         $st = "error"
-        if ($msg -match "Access.*denied|拒绝访问|Unauthorized|privilege|权限") {
+        if ($msg -match "Access.*denied|\u62d2\u7edd\u8bbf\u95ee|Unauthorized|privilege|\u6743\u9650") {
             $st = "restricted"
         }
         return [ordered]@{
@@ -233,7 +233,7 @@ $probeHardware = Invoke-SafeProbe -Name "hardware_storage" -Block {
         $evts = @(Get-WinEvent -FilterHashtable @{ LogName = "System"; StartTime = $since; Level = 1,2,3; ProviderName = @("nvlddmkm","amdkmdag","igfx","Display","dxgkrnl") } -MaxEvents 200 -ErrorAction Stop)
         $gpuErrors7d = $evts.Count
     } catch {
-        if ($_.Exception.Message -match "No events were found|找不到") {
+        if ($_.FullyQualifiedErrorId -match "NoMatchingEventsFound" -or $_.Exception.Message -match "No events were found|\u627e\u4e0d\u5230") {
             $gpuErrors7d = 0
         } else {
             $gpuErrors7d = "restricted"
@@ -325,11 +325,11 @@ $probeNetwork = Invoke-SafeProbe -Name "network" -Block {
         $wlanRaw = & netsh wlan show interfaces 2>$null
         if ($wlanRaw) {
             $wlanText = ($wlanRaw -join "`n")
-            $sig = if ($wlanText -match "(?:Signal|信号)\s*:\s*(\d+)%") { [int]$matches[1] } else { $null }
-            $chan = if ($wlanText -match "(?:Channel|信道)\s*:\s*(\d+)") { [int]$matches[1] } else { $null }
-            $radio = if ($wlanText -match "(?:Radio type|无线电类型)\s*:\s*(.+)") { $matches[1].Trim() } else { $null }
-            $rx = if ($wlanText -match "(?:Receive rate|接收速率).*?:\s*([\d\.]+)") { [double]$matches[1] } else { $null }
-            $tx = if ($wlanText -match "(?:Transmit rate|传输速率).*?:\s*([\d\.]+)") { [double]$matches[1] } else { $null }
+            $sig = if ($wlanText -match "(?:Signal|\u4fe1\u53f7)\s*:\s*(\d+)%") { [int]$matches[1] } else { $null }
+            $chan = if ($wlanText -match "(?:Channel|\u4fe1\u9053)\s*:\s*(\d+)") { [int]$matches[1] } else { $null }
+            $radio = if ($wlanText -match "(?:Radio type|\u65e0\u7ebf\u7535\u7c7b\u578b)\s*:\s*(.+)") { $matches[1].Trim() } else { $null }
+            $rx = if ($wlanText -match "(?:Receive rate|\u63a5\u6536\u901f\u7387).*?:\s*([\d\.]+)") { [double]$matches[1] } else { $null }
+            $tx = if ($wlanText -match "(?:Transmit rate|\u4f20\u8f93\u901f\u7387).*?:\s*([\d\.]+)") { [double]$matches[1] } else { $null }
             if ($sig -ne $null -or $chan -ne $null) {
                 $wifiInfo = [ordered]@{
                     signal_pct  = $sig

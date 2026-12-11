@@ -106,4 +106,6 @@
 
 #### 3. 一键还原命令
 再次给出带 `-ExecutionPolicy Bypass` 的 `Rollback-PCOpt.ps1` 完整命令。
+
+- 优化前后数值对比：如存在 `scripts/compare-audit.py`，在 Phase 3 复测生成 `after.json` 后直接运行 `python3 scripts/compare-audit.py before.json after.json` 自动生成精确的 Before/After 实测对比表（严禁口算或脑补提升百分比）。
 ````

@@ -17,9 +17,9 @@
 
 ### 方式一：一句话装成标准 Skill（推荐）
 把本仓库地址发给 Antigravity / Codex / Claude Code，说一句：
-```text
+``text
 帮我安装这个仓库里的 Skill：https://github.com/zxyzx0430/zxyzx-device-boost
-```
+``
 安装完成后直接调用：
 - `/win-boost`（Windows 10 / 11，可选 `场景：办公省电` / `游戏低延迟` / `综合流畅`）
 - `/android-boost`（Android 免 Root ADB，支持 USB 与无线调试，可选 `日常续航` / `游戏流畅` / `老机救卡`）
@@ -30,7 +30,7 @@
 | --- | --- | --- | --- |
 | **Windows 10 / 11** | [`windows/PROMPT.md`](./windows/PROMPT.md) | [`skills/win-boost/SKILL.md`](./skills/win-boost/SKILL.md) | [`scripts/win-audit.ps1`](./scripts/win-audit.ps1) |
 | **Android（免 Root）** | [`android/PROMPT.md`](./android/PROMPT.md) | [`skills/android-boost/SKILL.md`](./skills/android-boost/SKILL.md) | [`scripts/android-audit.ps1`](./scripts/android-audit.ps1) / [`android-audit.sh`](./scripts/android-audit.sh) |
-| **macOS** | [`mac/PROMPT.md`](./mac/PROMPT.md) | [`skills/mac-boost/SKILL.md`](./skills/mac-boost/SKILL.md) | [`scripts/mac-audit.sh`](./scripts/mac-audit.sh) |
+| **macOS** | [`mac/PROMPT.md`](./mac/PROMPT.md) | [`skills/mac-boost/SKILL.md`](./skills/mac-boost/SKILL.md) | [`scripts/mac-audit.sh` / `scripts/compare-audit.py`（自动比对 `before.json` 与 `after.json` 生成实测对比表）`](./scripts/mac-audit.sh` / `scripts/compare-audit.py`（自动比对 `before.json` 与 `after.json` 生成实测对比表）`) |
 
 ## Android 端 3 步极简准备（支持 USB 线或 Android 11+ 免线无线调试）
 

@@ -47,3 +47,4 @@ description: Safely diagnose and optimize macOS (Apple Silicon & Intel) in a 3-p
 
 - **Phase 2**：先高亮打印 `~/MacOpt-Backup/<日期时间>/` 路径与 `bash ~/MacOpt-Backup/<日期时间>/rollback-mac-opt.sh` 救命命令，再执行勾选项目。
 - **Phase 3**：必须输出 **优化前后实测对比表**（`维度 | 核心指标 | 优化前（实测） | 优化后（实测） | 变化幅度 | 备注`），列出已生效项、硬件边界说明，并再次给出完整一键还原命令。
+- 优化前后数值对比：如存在 `scripts/compare-audit.py`，在 Phase 3 复测生成 `after.json` 后直接运行 `python3 scripts/compare-audit.py before.json after.json` 自动生成精确的 Before/After 实测对比表（严禁口算或脑补提升百分比）。

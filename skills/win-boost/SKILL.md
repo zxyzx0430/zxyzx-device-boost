@@ -61,3 +61,4 @@ description: Safely diagnose and optimize Windows 10/11 PCs using deterministic 
 
 - **Phase 2（先亮退路再动工）**：先落盘备份、尝试建系统还原点并生成 `Rollback-PCOpt.ps1`，**在改任何设置前先高亮打印**备份绝对路径与带 `-ExecutionPolicy Bypass` 的一键还原救命命令，再执行勾选项目。
 - **Phase 3**：必须输出 **优化前后实测对比表**（`维度 | 核心指标 | 优化前（实测） | 优化后（实测） | 变化幅度 | 备注（是否需重启 / 采样条件）`），区分立即生效项与重启生效项，给出 `Verify-PCOpt.ps1` 验收命令，说明硬件/宽带物理上限（如旧百兆网线陷阱），并再次给出完整一键还原命令。
+- 优化前后数值对比：如存在 `scripts/compare-audit.py`，在 Phase 3 复测生成 `after.json` 后直接运行 `python3 scripts/compare-audit.py before.json after.json` 自动生成精确的 Before/After 实测对比表（严禁口算或脑补提升百分比）。

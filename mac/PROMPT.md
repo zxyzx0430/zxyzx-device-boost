@@ -63,4 +63,6 @@
 | 网络 | 公网 Ping / DNS 延迟（中位数） | | | | |
 
 最后列出已生效项、硬件边界说明，并再次给出完整一键还原命令。
+
+- 优化前后数值对比：如存在 `scripts/compare-audit.py`，在 Phase 3 复测生成 `after.json` 后直接运行 `python3 scripts/compare-audit.py before.json after.json` 自动生成精确的 Before/After 实测对比表（严禁口算或脑补提升百分比）。
 ````

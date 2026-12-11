@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -133,10 +134,75 @@ def test_mac_sh_non_darwin():
     r = subprocess.run(["bash", str(SCRIPTS / "mac-audit.sh")], capture_output=True, text=True)
     assert_true(r.returncode == 1 and json.loads(r.stdout)["meta"]["status"] == "unsupported_os", "Rejects non-macOS host cleanly")
 
+
+def test_ps1_pure_ascii():
+    print("6. PowerShell 5.1 Pure-ASCII Encoding Guardrail")
+    for ps1 in sorted((ROOT / "scripts").glob("*.ps1")):
+        bad = [b for b in ps1.read_bytes() if b > 127]
+        assert_true(len(bad) == 0, f"{ps1.name} is 100% pure ASCII (PS 5.1 locale-safe; non-ASCII={len(bad)})")
+
+
+def test_compare_audit():
+    print("7. Before/After Benchmark Comparator (compare-audit.py)")
+    comp = ROOT / "scripts" / "compare-audit.py"
+    def run_c(args):
+        return subprocess.run(args, capture_output=True, text=True)
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        wb = {
+            "meta": {"tool": "zxyzx-device-boost/win-audit", "scenario": "balanced"},
+            "probes": {
+                "hardware_storage": {"data": {"ram_used_pct": 72.0, "ram_free_gb": 4.5, "process_count": 210, "gpu_error_events_7d": 2}},
+                "network": {"data": {"ping_gateway": {"median_ms": 4.0}, "ping_public": {"median_ms": 28.0}, "dns_latency_ms": {"median_ms": 45.0}}},
+                "browsers": {"data": {"chrome": {"total_ws_mb": 2400.0}}},
+                "startup_tasks": {"data": {"run_keys": [1, 2, 3], "startup_folders": [1], "non_ms_tasks": [1, 2]}},
+                "storage_pagefile": {"data": {"user_temp_mb": 1800.0}},
+            },
+        }
+        wa = {
+            "meta": {"tool": "zxyzx-device-boost/win-audit", "scenario": "balanced"},
+            "probes": {
+                "hardware_storage": {"data": {"ram_used_pct": 58.0, "ram_free_gb": 6.7, "process_count": 170, "gpu_error_events_7d": 0}},
+                "network": {"data": {"ping_gateway": {"median_ms": 2.0}, "ping_public": {"median_ms": 21.0}, "dns_latency_ms": {"median_ms": 18.0}}},
+                "browsers": {"data": {"chrome": {"total_ws_mb": 1500.0}}},
+                "startup_tasks": {"data": {"run_keys": [1], "startup_folders": [], "non_ms_tasks": [1]}},
+                "storage_pagefile": {"data": {"user_temp_mb": 120.0}},
+            },
+        }
+        (td / "wb.json").write_text(json.dumps(wb), encoding="utf-8")
+        (td / "wa.json").write_text(json.dumps(wa), encoding="utf-8")
+        r = run_c([sys.executable, str(comp), str(td / "wb.json"), str(td / "wa.json")])
+        assert_true(r.returncode == 0 and "改善" in r.stdout and "| 指标 |" in r.stdout, "Windows before/after Markdown table renders cleanly")
+
+        rj = run_c([sys.executable, str(comp), str(td / "wb.json"), str(td / "wa.json"), "--json"])
+        dj = json.loads(rj.stdout)
+        assert_true(rj.returncode == 0 and len(dj["metrics"]) == 10, "Windows --json mode returns all 10 metrics")
+
+        ab = {"meta": {"tool": "zxyzx-device-boost/android-audit", "scenario": "balanced"}, "device_thermal": {"battery_temp_c": 41.5, "thermal_status": 2}, "memory": {"mem_available_mb": 1800, "swap_free_mb": 500}, "network": {"ping_public_raw": "rtt min/avg/max/mdev = 20.0/32.0/45.0/5.0 ms"}, "disabled_packages_cnt": 0}
+        aa = {"meta": {"tool": "zxyzx-device-boost/android-audit", "scenario": "balanced"}, "device_thermal": {"battery_temp_c": 36.0, "thermal_status": 0}, "memory": {"mem_available_mb": 2600, "swap_free_mb": 900}, "network": {"ping_public_raw": "rtt min/avg/max/mdev = 18.0/24.0/30.0/3.0 ms"}, "disabled_packages_cnt": 5}
+        (td / "ab.json").write_text(json.dumps(ab), encoding="utf-8")
+        (td / "aa.json").write_text(json.dumps(aa), encoding="utf-8")
+        ra = run_c([sys.executable, str(comp), str(td / "ab.json"), str(td / "aa.json")])
+        assert_true(ra.returncode == 0 and "电池温度" in ra.stdout and "改善" in ra.stdout, "Android before/after comparison renders cleanly")
+
+        mb = {"meta": {"tool": "zxyzx-device-boost/mac-audit", "scenario": "balanced"}, "swap_usage": "total = 4096.00M  used = 2.00G  free = 2048.00M", "storage_caches_mb": {"user_caches_mb": 4200.0, "homebrew_cache_mb": 1800.0}, "ping_public_raw": "round-trip min/avg/max/stddev = 15.0/25.0/35.0/4.0 ms"}
+        ma = {"meta": {"tool": "zxyzx-device-boost/mac-audit", "scenario": "balanced"}, "swap_usage": "total = 2048.00M  used = 512.00M  free = 1536.00M", "storage_caches_mb": {"user_caches_mb": 1200.0, "homebrew_cache_mb": 120.0}, "ping_public_raw": "round-trip min/avg/max/stddev = 14.0/19.0/24.0/2.0 ms"}
+        (td / "mb.json").write_text(json.dumps(mb), encoding="utf-8")
+        (td / "ma.json").write_text(json.dumps(ma), encoding="utf-8")
+        rm = run_c([sys.executable, str(comp), str(td / "mb.json"), str(td / "ma.json")])
+        assert_true(rm.returncode == 0 and "Swap 已用空间" in rm.stdout and "改善" in rm.stdout, "macOS before/after comparison renders cleanly")
+
+        rx = run_c([sys.executable, str(comp), str(td / "wb.json"), str(td / "ab.json")])
+        assert_true(rx.returncode == 2, "Rejects cross-platform JSON mismatch with exit code 2")
+
+
 if __name__ == "__main__":
     test_static_safety()
     test_bash_syntax()
     test_docs_skill_sync()
     test_android_sh_edge_cases()
     test_mac_sh_non_darwin()
+    test_ps1_pure_ascii()
+    test_compare_audit()
     print("\nALL STRESS, SYNC & EDGE-CASE TESTS PASSED.")
