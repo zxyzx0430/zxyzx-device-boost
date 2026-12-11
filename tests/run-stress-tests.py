@@ -152,23 +152,21 @@ def test_compare_audit():
         td = Path(td)
         wb = {
             "meta": {"tool": "zxyzx-device-boost/win-audit", "scenario": "balanced"},
-            "probes": {
+            "safety_stop": {"triggered": False, "alerts": []},
                 "hardware_storage": {"data": {"ram_used_pct": 72.0, "ram_free_gb": 4.5, "process_count": 210, "gpu_error_events_7d": 2}},
                 "network": {"data": {"ping_gateway": {"median_ms": 4.0}, "ping_public": {"median_ms": 28.0}, "dns_latency_ms": {"median_ms": 45.0}}},
                 "browsers": {"data": {"chrome": {"total_ws_mb": 2400.0}}},
                 "startup_tasks": {"data": {"run_keys": [1, 2, 3], "startup_folders": [1], "non_ms_tasks": [1, 2]}},
                 "storage_pagefile": {"data": {"user_temp_mb": 1800.0}},
-            },
         }
         wa = {
             "meta": {"tool": "zxyzx-device-boost/win-audit", "scenario": "balanced"},
-            "probes": {
+            "safety_stop": {"triggered": False, "alerts": []},
                 "hardware_storage": {"data": {"ram_used_pct": 58.0, "ram_free_gb": 6.7, "process_count": 170, "gpu_error_events_7d": 0}},
                 "network": {"data": {"ping_gateway": {"median_ms": 2.0}, "ping_public": {"median_ms": 21.0}, "dns_latency_ms": {"median_ms": 18.0}}},
                 "browsers": {"data": {"chrome": {"total_ws_mb": 1500.0}}},
                 "startup_tasks": {"data": {"run_keys": [1], "startup_folders": [], "non_ms_tasks": [1]}},
                 "storage_pagefile": {"data": {"user_temp_mb": 120.0}},
-            },
         }
         (td / "wb.json").write_text(json.dumps(wb), encoding="utf-8")
         (td / "wa.json").write_text(json.dumps(wa), encoding="utf-8")

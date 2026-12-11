@@ -60,7 +60,7 @@ def fmt_delta(b, a, unit="", lower_is_better=True):
 
 
 def compare_windows(b, a):
-    bp, ap = b.get("probes", {}), a.get("probes", {})
+    bp, ap = (b.get("probes") or b), (a.get("probes") or a)
     bhw, ahw = bp.get("hardware_storage", {}).get("data") or {}, ap.get("hardware_storage", {}).get("data") or {}
     bnet, anet = bp.get("network", {}).get("data") or {}, ap.get("network", {}).get("data") or {}
     bbr, abr = bp.get("browsers", {}).get("data") or {}, ap.get("browsers", {}).get("data") or {}
@@ -142,7 +142,7 @@ def main():
     warnings = []
     if (b.get("meta") or {}).get("scenario") != (a.get("meta") or {}).get("scenario"):
         warnings.append(f"测试场景不一致: before={(b.get('meta') or {}).get('scenario')} vs after={(a.get('meta') or {}).get('scenario')}")
-    if (b.get("safety") or {}).get("safety_stop") or (a.get("safety") or {}).get("safety_stop"):
+    if (b.get("safety_stop") or {}).get("triggered") or (a.get("safety_stop") or {}).get("triggered") or (b.get("safety") or {}).get("safety_stop") or (a.get("safety") or {}).get("safety_stop"):
         warnings.append("检测到 Safety Stop 硬件/温控告警，请先排查硬件安全问题。")
 
     if "win-audit" in b_tool:
