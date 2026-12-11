@@ -126,6 +126,8 @@ def compare_mac(b, a):
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Compare before.json and after.json audit benchmarks.")
     parser.add_argument("before", help="Path to before.json")
     parser.add_argument("after", help="Path to after.json")
@@ -171,7 +173,7 @@ def main():
 
     print(f"### 优化前后实测对比（{b_tool}）\n")
     for w in warnings:
-        print(f"> ⚠️ {w}\n")
+        print(f"> [!] {w}\n")
     print("| 指标 | 优化前 (Before) | 优化后 (After) | 变化 / 结论 |")
     print("| :--- | :--- | :--- | :--- |")
     for name, bv, av, unit, lower_better in rows:
