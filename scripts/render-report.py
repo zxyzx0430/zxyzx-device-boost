@@ -54,7 +54,35 @@ def score_and_findings(data):
         hw = (root.get("hardware_storage") or {}).get("data") or {}
         net = (root.get("network") or {}).get("data") or {}
         br = (root.get("browsers") or {}).get("data") or {}
+        st = (root.get("startup_tasks") or {}).get("data") or {}
         dsk = (root.get("storage_pagefile") or {}).get("data") or {}
+
+        disks = {str(d.get("drive", "")).upper(): d for d in (hw.get("logical_disks") or []) if isinstance(d, dict)}
+        c_disk = disks.get("C:", {})
+        if isinstance(c_disk.get("free_pct"), (int, float)):
+            if c_disk["free_pct"] < 10:
+                score -= 12
+                findings.append(("red", f"C 盘剩余空间仅 {c_disk['free_pct']}%（{c_disk.get('free_gb')} GB）", "系统盘低于 10% 会影响更新、页面文件和临时文件。优先迁移大文件、清理缓存，并确认 TEMP 不在 C 盘。"))
+            elif c_disk["free_pct"] < 15:
+                score -= 6
+                findings.append(("yellow", f"C 盘剩余空间偏低（{c_disk['free_pct']}%，{c_disk.get('free_gb')} GB）", "建议保持至少 15% 空闲，避免更新失败与页面文件扩展受限。"))
+
+        commit = hw.get("commit") or {}
+        if isinstance(commit.get("free_pct"), (int, float)):
+            if commit["free_pct"] < 10:
+                score -= 14
+                findings.append(("red", f"提交内存仅剩 {commit.get('free_gb')} GB（{commit['free_pct']}%）", "提交内存耗尽会导致程序崩溃或整机卡死。关闭不用的 Agent/浏览器实例，确认页面文件已按配置生效并重启。"))
+            elif commit["free_pct"] < 20:
+                score -= 7
+                findings.append(("yellow", f"提交内存偏低（剩余 {commit.get('free_gb')} GB，{commit['free_pct']}%）", "后台进程占用较高，建议减少常驻应用或适当增大页面文件。"))
+
+        if dsk.get("pagefile_reboot_required"):
+            score -= 5
+            findings.append(("yellow", "页面文件配置大于当前分配，尚未生效", "重启后系统才会按新配置扩展页面文件，提交内存上限随之提高。"))
+
+        if (hw.get("os_support") or {}).get("status") == "eol":
+            score -= 8
+            findings.append(("yellow", "Windows 10 已结束支持", "2025-10-14 后不再提供常规安全更新；建议规划升级 Windows 11 或确认 ESU 覆盖。"))
 
         if hw.get("ram_used_pct") and hw["ram_used_pct"] >= 80:
             score -= 15
@@ -81,6 +109,11 @@ def score_and_findings(data):
         if net.get("vpn_proxy_detected"):
             banners.append(("yellow", "检测到代理或 VPN 虚拟网卡处于活动状态，网络延迟/Bufferbloat 指标仅供参考。"))
 
+        wifi = net.get("wifi") or {}
+        if wifi.get("band") == "2.4GHz" and isinstance(wifi.get("rx_mbps"), (int, float)) and wifi["rx_mbps"] < 300:
+            score -= 4
+            findings.append(("yellow", f"Wi-Fi 工作在 2.4GHz（链路 {wifi.get('rx_mbps')} Mbps）", "2.4GHz 抗干扰差；若路由器支持，优先连接 5GHz 以减少延迟抖动。"))
+
         bb = net.get("bufferbloat") or {}
         if bb.get("grade") in ("C", "D"):
             score -= 10
@@ -91,9 +124,36 @@ def score_and_findings(data):
                 score -= 6
                 findings.append(("yellow", f"{bk.upper()} 检测到重复广告拦截扩展", "同时开启多个拦截器会显著拖慢页面渲染并增加内存占用。"))
 
-        if (dsk.get("user_temp_mb") or 0) >= 1000:
+        wv2 = br.get("webview2") or {}
+        if isinstance(wv2.get("total_ws_mb"), (int, float)) and wv2["total_ws_mb"] >= 800:
+            score -= 6
+            findings.append(("yellow", f"WebView2 进程组占用 {wv2['total_ws_mb']} MB", "多个内嵌 Chromium 应用常驻；关闭不用的客户端可释放内存与提交量。"))
+
+        reclaim = dsk.get("user_temp_reclaimable_mb")
+        total_temp = dsk.get("user_temp_mb")
+        if isinstance(reclaim, (int, float)) and reclaim >= 500:
             score -= 5
-            findings.append(("yellow", f"用户临时文件较大 ({dsk.get('user_temp_mb')} MB)", "可通过 WIN-01 安全清理超过 24 小时的临时文件。"))
+            findings.append(("yellow", f"临时目录有 {reclaim} MB 超过 24 小时未修改", "可通过 WIN-01 安全清理这些旧文件；不会触碰近期文件或正在使用的文件。"))
+        elif isinstance(total_temp, (int, float)) and total_temp >= 1000:
+            findings.append(("green", f"临时目录总量 {total_temp} MB，但 24h+ 可清理仅 {reclaim if reclaim is not None else 0} MB", "TEMP 可能位于非系统盘或文件较新，暂不需要清理。"))
+
+        run_count = st.get("registry_run_count")
+        if run_count is None:
+            run_count = len(st.get("registry_run_items") or []) + len(st.get("startup_folders") or [])
+        task_count = st.get("third_party_tasks_count")
+        if task_count is None:
+            task_count = len(st.get("third_party_tasks") or [])
+        if isinstance(task_count, int) and task_count >= 30:
+            score -= 6
+            findings.append(("yellow", f"非微软计划任务 {task_count} 项", "逐项确认用途后再禁用；WIN-08 只接受用户明确指定的任务名，并保存回滚状态。"))
+        elif isinstance(task_count, int) and task_count >= 20:
+            score -= 3
+            findings.append(("yellow", f"非微软计划任务偏多（{task_count} 项）", "建议在任务计划程序中按发布者与触发器复核。"))
+
+        battery = hw.get("battery_health") or {}
+        if isinstance(battery.get("wear_pct"), (int, float)) and battery["wear_pct"] >= 20:
+            score -= 6
+            findings.append(("yellow", f"电池损耗约 {battery['wear_pct']}%", "续航下降属于硬件老化；高负载时关注温度与电源计划。"))
 
         for note in (data.get("admin_required_notes") or []):
             banners.append(("yellow", note))
@@ -139,19 +199,85 @@ def extract_metrics(data):
         br = (root.get("browsers") or {}).get("data") or {}
         st = (root.get("startup_tasks") or {}).get("data") or {}
         dsk = (root.get("storage_pagefile") or {}).get("data") or {}
-        br_ws = sum(v.get("total_ws_mb", 0) for v in br.values() if isinstance(v, dict) and isinstance(v.get("total_ws_mb"), (int, float))) if isinstance(br, dict) else None
-        st_cnt = sum(len(st.get(k) or []) for k in ("run_keys", "startup_folders", "non_ms_tasks")) if isinstance(st, dict) else None
+
+        def disk(letter):
+            for d in hw.get("logical_disks") or []:
+                if str(d.get("drive", "")).upper().startswith(letter.upper()):
+                    return d
+            return {}
+
+        def count_value(count_key, list_key, legacy_key=None):
+            if isinstance(st.get(count_key), (int, float)):
+                return int(st[count_key])
+            for key in (list_key, legacy_key):
+                if key and isinstance(st.get(key), list):
+                    return len(st[key])
+            return None
+
+        def dns_median():
+            obj = net.get("dns_latency_ms") or {}
+            for key in ("median_ms", "median"):
+                if isinstance(obj.get(key), (int, float)):
+                    return obj[key]
+            return None
+
+        def pagefile(letter):
+            for p in dsk.get("pagefiles") or []:
+                if str(p.get("name", "")).upper().startswith(letter.upper()):
+                    return p
+            return {}
+
+        def browser_cache():
+            total = 0.0
+            found = False
+            for key in ("chrome", "edge"):
+                entry = br.get(key) or {}
+                caches = entry.get("caches_mb") or {}
+                for v in caches.values():
+                    if isinstance(v, (int, float)):
+                        total += v
+                        found = True
+            return round(total, 1) if found else None
+
+        def browser_ws():
+            vals = [
+                (br.get(key) or {}).get("total_ws_mb")
+                for key in ("chrome", "edge")
+                if isinstance((br.get(key) or {}).get("total_ws_mb"), (int, float))
+            ]
+            return round(sum(vals), 1) if vals else None
+
+        c_disk = disk("C:")
+        commit = hw.get("commit") or {}
+        pf_d = pagefile("D:")
+        wifi = net.get("wifi") or {}
+        battery = hw.get("battery_health") or {}
         return [
+            ("C 盘剩余空间", c_disk.get("free_gb"), "GB", False),
+            ("C 盘剩余比例", c_disk.get("free_pct"), "%", False),
+            ("提交内存剩余", commit.get("free_gb"), "GB", False),
+            ("提交内存剩余比例", commit.get("free_pct"), "%", False),
             ("内存占用率", hw.get("ram_used_pct"), "%", True),
             ("可用内存", hw.get("ram_free_gb"), "GB", False),
             ("活跃进程数", hw.get("process_count"), "个", True),
+            ("HKCU/HKLM Run 启动项", count_value("registry_run_count", "registry_run_items", "run_keys"), "项", True),
+            ("启动文件夹项", count_value("startup_folder_count", "startup_folders"), "项", True),
+            ("非微软计划任务", count_value("third_party_tasks_count", "third_party_tasks", "non_ms_tasks"), "项", True),
+            ("用户临时目录总大小", dsk.get("user_temp_mb"), "MB", True),
+            ("临时目录可回收 (24h+)", dsk.get("user_temp_reclaimable_mb"), "MB", True),
+            ("浏览器缓存合计", browser_cache(), "MB", True),
+            ("Chrome/Edge 内存 (WS)", browser_ws(), "MB", True),
+            ("WebView2 内存 (WS)", (br.get("webview2") or {}).get("total_ws_mb"), "MB", True),
             ("网关 Ping 中位数", (net.get("ping_gateway") or {}).get("median_ms"), "ms", True),
             ("外网 Ping 中位数", (net.get("ping_public") or {}).get("median_ms"), "ms", True),
-            ("DNS 解析中位数", (net.get("dns_latency_ms") or {}).get("median_ms"), "ms", True),
+            ("DNS 解析中位数", dns_median(), "ms", True),
             ("Bufferbloat 增量", (net.get("bufferbloat") or {}).get("delta_public_ms"), "ms", True),
-            ("浏览器总内存 (WS)", round(br_ws, 1) if br_ws is not None else None, "MB", True),
-            ("开机启动/计划任务", st_cnt, "项", True),
-            ("用户临时文件", dsk.get("user_temp_mb"), "MB", True),
+            ("Wi-Fi 信号", wifi.get("signal_pct"), "%", False),
+            ("Wi-Fi 链路速率", wifi.get("rx_mbps"), "Mbps", False),
+            ("D 盘页面文件分配", pf_d.get("allocated_base_mb"), "MB", False),
+            ("D 盘页面文件已用", pf_d.get("current_usage_mb"), "MB", True),
+            ("7天 GPU 驱动错误", hw.get("gpu_error_events_7d"), "次", True),
+            ("电池损耗", battery.get("wear_pct"), "%", True),
         ]
     if "android-audit" in tool:
         dt = data.get("device_thermal") or {}
@@ -290,7 +416,7 @@ def render_html(before_data, after_data=None):
     <thead>{table_head}</thead>
     <tbody>{''.join(rows_html)}</tbody>
   </table>
-  <footer>Generated offline by zxyzx-device-boost v3.0 · 100% deterministic local measurement · Zero cloud upload</footer>
+  <footer>Generated offline by zxyzx-device-boost v3.2 · 100% deterministic local measurement · Zero cloud upload</footer>
 </div>
 </body>
 </html>"""

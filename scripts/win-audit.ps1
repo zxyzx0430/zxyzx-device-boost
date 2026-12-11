@@ -15,10 +15,14 @@ param(
 
     [switch]$SkipNetwork,
     [switch]$SkipBufferbloat,
+    [switch]$SkipDpc,
+    [switch]$SkipStorageScan,
 
     [int]$PingCount = 5,
 
-    [int]$PingTimeoutMs = 1500
+    [int]$PingTimeoutMs = 1500,
+
+    [int]$BufferbloatBytes = 16777216
 )
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -28,6 +32,10 @@ try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
     $OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
+
+# Localized Wi-Fi band label built from code points to keep this file pure ASCII.
+$CjkBand = -join [char[]]@(0x9891, 0x6BB5)
+$BandPattern = "(?:Band|" + [regex]::Escape($CjkBand) + ")\s*:\s*(.+)"
 
 $swTotal = [System.Diagnostics.Stopwatch]::StartNew()
 
@@ -88,7 +96,7 @@ function Measure-PingHost {
         [int]$Count = 5,
         [int]$TimeoutMs = 1500
     )
-    $rtts = New-Object System.Collections.Generic.List[double]
+    $rtts = [System.Collections.Generic.List[double]]::new()
     $loss = 0
     $pinger = $null
     try {
@@ -109,6 +117,12 @@ function Measure-PingHost {
         if ($pinger) { $pinger.Dispose() }
     }
     $stats = Get-StatsFromNumbers -Values ($rtts.ToArray())
+    $jitter = $null
+    if ($rtts.Count -gt 1 -and $null -ne $stats.median) {
+        $sq = 0.0
+        foreach ($v in $rtts) { $sq += [Math]::Pow(($v - [double]$stats.median), 2) }
+        $jitter = [Math]::Round([Math]::Sqrt($sq / $rtts.Count), 2)
+    }
     return [ordered]@{
         target   = $Target
         sent     = $Count
@@ -117,28 +131,420 @@ function Measure-PingHost {
         min_ms   = $stats.min
         median_ms = $stats.median
         max_ms   = $stats.max
+        jitter_ms = $jitter
     }
 }
 
 function Get-DirSizeMB {
     param([string]$Path, [int]$MaxFiles = 15000)
-    if (-not (Test-Path -LiteralPath $Path)) { return 0.0 }
+    $info = Get-DirSizeInfo -Path $Path -MaxFiles $MaxFiles
+    if ($null -eq $info) { return $null }
+    return $info.size_mb
+}
+
+function Get-DirSizeInfo {
+    param(
+        [string]$Path,
+        [int]$MaxFiles = 15000,
+        [int]$TimeBudgetMs = 20000
+    )
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $sum = [int64]0
+    $n = 0
+    $truncated = $false
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($Path)
+    while ($stack.Count -gt 0) {
+        if ($sw.ElapsedMilliseconds -gt $TimeBudgetMs) { $truncated = $true; break }
+        $dir = $stack.Pop()
+        try {
+            foreach ($f in [System.IO.Directory]::EnumerateFiles($dir)) {
+                try {
+                    $sum += (New-Object System.IO.FileInfo($f)).Length
+                    $n++
+                } catch {}
+                if ($n -ge $MaxFiles) { $truncated = $true; break }
+            }
+        } catch {}
+        if ($n -ge $MaxFiles) { break }
+        try {
+            foreach ($sub in [System.IO.Directory]::EnumerateDirectories($dir)) {
+                try {
+                    $di = New-Object System.IO.DirectoryInfo($sub)
+                    if (-not ($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                        $stack.Push($sub)
+                    }
+                } catch {}
+            }
+        } catch {}
+    }
+    return [ordered]@{
+        size_mb   = [Math]::Round($sum / 1MB, 1)
+        files     = $n
+        truncated = $truncated
+    }
+}
+
+function Get-TempReclaimableInfo {
+    param([string]$Path, [int]$MaxFiles = 20000, [int]$TimeBudgetMs = 20000)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $cutoff = (Get-Date).AddHours(-24)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $total = [int64]0
+    $old = [int64]0
+    $oldCount = 0
+    $n = 0
+    $truncated = $false
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($Path)
+    while ($stack.Count -gt 0) {
+        if ($sw.ElapsedMilliseconds -gt $TimeBudgetMs) { $truncated = $true; break }
+        $dir = $stack.Pop()
+        try {
+            foreach ($f in [System.IO.Directory]::EnumerateFiles($dir)) {
+                try {
+                    $fi = New-Object System.IO.FileInfo($f)
+                    $total += $fi.Length
+                    if ($fi.LastWriteTime -lt $cutoff) {
+                        $old += $fi.Length
+                        $oldCount++
+                    }
+                    $n++
+                } catch {}
+                if ($n -ge $MaxFiles) { $truncated = $true; break }
+            }
+        } catch {}
+        if ($n -ge $MaxFiles) { break }
+        try {
+            foreach ($sub in [System.IO.Directory]::EnumerateDirectories($dir)) {
+                try {
+                    $di = New-Object System.IO.DirectoryInfo($sub)
+                    if (-not ($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                        $stack.Push($sub)
+                    }
+                } catch {}
+            }
+        } catch {}
+    }
+    return [ordered]@{
+        total_mb      = [Math]::Round($total / 1MB, 1)
+        reclaimable_mb = [Math]::Round($old / 1MB, 1)
+        reclaimable_files = $oldCount
+        files         = $n
+        truncated     = $truncated
+    }
+}
+
+function Get-CommitInfo {
     try {
-        $sum = [int64]0
-        $n = 0
-        $files = [System.IO.Directory]::EnumerateFiles($Path, "*", [System.IO.SearchOption]::AllDirectories)
-        foreach ($f in $files) {
-            $n++
-            try {
-                $fi = New-Object System.IO.FileInfo($f)
-                $sum += $fi.Length
-            } catch {}
-            if ($n -ge $MaxFiles) { break }
+        $m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop
+        $limit = [double]$m.CommitLimit
+        $used = [double]$m.CommittedBytes
+        if ($limit -le 0) { return $null }
+        return [ordered]@{
+            limit_gb  = [Math]::Round($limit / 1GB, 2)
+            used_gb   = [Math]::Round($used / 1GB, 2)
+            free_gb   = [Math]::Round(($limit - $used) / 1GB, 2)
+            free_pct  = [Math]::Round((($limit - $used) / $limit) * 100, 1)
+            peak_gb   = $null
         }
-        return [Math]::Round($sum / 1MB, 1)
     } catch {
         return $null
     }
+}
+
+function Get-FastStartupEnabled {
+    try {
+        $v = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power" -Name HiberbootEnabled -ErrorAction Stop).HiberbootEnabled
+        return ([int]$v -eq 1)
+    } catch {
+        return $null
+    }
+}
+
+function Get-OsSupportStatus {
+    param([string]$Caption, [string]$Build)
+    $b = 0
+    [void][int]::TryParse($Build, [ref]$b)
+    if ($b -gt 0 -and $b -lt 22000) {
+        return [ordered]@{ status = "eol"; note = "Windows 10 support ended 2025-10-14; plan upgrade or ESU." }
+    }
+    if ($b -ge 22000) {
+        return [ordered]@{ status = "supported"; note = "Windows 11 is within support." }
+    }
+    return [ordered]@{ status = "unknown"; note = "" }
+}
+
+function Get-DeliveryOptimizationPolicy {
+    try {
+        $p = Get-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization" -Name DODownloadMode -ErrorAction SilentlyContinue
+        if ($null -ne $p) { return [ordered]@{ configured = $true; value = $p.DODownloadMode } }
+    } catch {}
+    return [ordered]@{ configured = $false; value = $null }
+}
+
+function Get-StartupApprovedMap {
+    $map = @{}
+    try {
+        $p = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" -ErrorAction Stop
+        foreach ($prop in $p.PSObject.Properties) {
+            if ($prop.Name -match "^PS") { continue }
+            $bytes = $prop.Value
+            $enabled = $true
+            if ($bytes -is [byte[]] -and $bytes.Length -gt 0) {
+                $enabled = (($bytes[0] -band 1) -eq 0)
+            }
+            $map[$prop.Name] = $enabled
+        }
+    } catch {}
+    return $map
+}
+
+function Get-StartupFolderItems {
+    $items = [System.Collections.Generic.List[object]]::new()
+    $roots = @(
+        @{ scope = "HKCU"; path = (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup") },
+        @{ scope = "HKLM"; path = (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\StartUp") }
+    )
+    foreach ($r in $roots) {
+        if (-not (Test-Path -LiteralPath $r.path)) { continue }
+        try {
+            Get-ChildItem -LiteralPath $r.path -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "desktop.ini" } | ForEach-Object {
+                $items.Add([ordered]@{
+                    scope = $r.scope
+                    name  = $_.Name
+                    path  = $_.FullName
+                })
+            }
+        } catch {}
+    }
+    return $items
+}
+
+function Get-BatteryHealth {
+    try {
+        $bat = @(Get-CimInstance Win32_Battery -ErrorAction Stop)
+        if ($bat.Count -eq 0) { return $null }
+        $design = $null
+        $full = $null
+        try {
+            $static = Get-CimInstance -Namespace "root\wmi" -ClassName BatteryStaticData -ErrorAction Stop | Select-Object -First 1
+            if ($static -and $static.DesignedCapacity) { $design = [double]$static.DesignedCapacity }
+        } catch {}
+        try {
+            $fc = Get-CimInstance -Namespace "root\wmi" -ClassName BatteryFullChargedCapacity -ErrorAction Stop | Select-Object -First 1
+            if ($fc -and $fc.FullChargedCapacity) { $full = [double]$fc.FullChargedCapacity }
+        } catch {}
+        $wear = $null
+        if ($design -and $full -and $design -gt 0) {
+            $wear = [Math]::Round((1 - ($full / $design)) * 100, 1)
+        }
+        return [ordered]@{
+            present = $true
+            design_mwh = $design
+            full_charge_mwh = $full
+            wear_pct = $wear
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Get-DpcIsrSample {
+    param([int]$Samples = 3, [int]$IntervalMs = 1000)
+    $dpc = [System.Collections.Generic.List[double]]::new()
+    $isr = [System.Collections.Generic.List[double]]::new()
+    for ($i = 0; $i -lt $Samples; $i++) {
+        try {
+            $p = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction Stop
+            $dpc.Add([double]$p.PercentDPCTime)
+            $isr.Add([double]$p.PercentInterruptTime)
+        } catch {}
+        if ($i -lt ($Samples - 1)) { Start-Sleep -Milliseconds $IntervalMs }
+    }
+    if ($dpc.Count -eq 0) { return $null }
+    return [ordered]@{
+        dpc_pct_avg = [Math]::Round((($dpc | Measure-Object -Average).Average), 2)
+        isr_pct_avg = [Math]::Round((($isr | Measure-Object -Average).Average), 2)
+        samples = $dpc.Count
+    }
+}
+
+function Get-CurrentCpuTop {
+    param([int]$Top = 10)
+    $rows = @()
+    try {
+        $rows = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction Stop |
+            Where-Object { $_.Name -notin @("_Total", "Idle") -and $_.PercentProcessorTime -gt 0 } |
+            Sort-Object PercentProcessorTime -Descending |
+            Select-Object -First $Top |
+            ForEach-Object {
+                [ordered]@{
+                    name = $_.Name
+                    pid = $_.IDProcess
+                    cpu_pct = [int]$_.PercentProcessorTime
+                    ws_mb = [Math]::Round(([double]$_.WorkingSet / 1MB), 1)
+                }
+            })
+    } catch {}
+    return $rows
+}
+
+function Protect-CommandLine {
+    param([string]$CommandLine)
+    if (-not $CommandLine) { return $CommandLine }
+    $redacted = $CommandLine
+    $patterns = @(
+        @('(?i)(--?(?:token|api[-_]?key|apikey|password|passwd|pwd|secret|access[-_]?key|auth[-_]?token|client[-_]?secret|refresh[-_]?token)(?:\s*=\s*|\s+))("[^"]*"|''[^'']*''|\S+)', '$1<redacted>'),
+        @('(?i)(Authorization\s*:\s*(?:Bearer|Basic)\s+)\S+', '$1<redacted>'),
+        @('(?i)\b(Bearer\s+)[A-Za-z0-9\-\._~\+/]+=*', '$1<redacted>'),
+        @('(?i)((?:"?(?:api[_-]?key|token|password|secret|authorization)"?\s*[:=]\s*))"[^"]*"', '$1"<redacted>"'),
+        @('\b(?:sk-[A-Za-z0-9_\-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9\-]{8,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_\-]{20,})', '<redacted>')
+    )
+    foreach ($p in $patterns) {
+        $redacted = [regex]::Replace($redacted, $p[0], $p[1])
+    }
+    if ($redacted.Length -gt 220) { $redacted = $redacted.Substring(0, 220) + "..." }
+    return $redacted
+}
+
+function Get-ProcessCommandLines {
+    param([int[]]$Pids)
+    $map = @{}
+    foreach ($pidValue in $Pids) {
+        try {
+            $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $pidValue) -ErrorAction Stop
+            if ($p) {
+                $map[[string]$pidValue] = [ordered]@{
+                    executable_path = [string]$p.ExecutablePath
+                    command_line = (Protect-CommandLine -CommandLine ([string]$p.CommandLine))
+                }
+            }
+        } catch {}
+    }
+    return $map
+}
+
+function Get-StorageReliability {
+    param([string]$FriendlyName)
+    try {
+        $d = Get-PhysicalDisk -FriendlyName $FriendlyName -ErrorAction Stop | Select-Object -First 1
+        if (-not $d) { return $null }
+        $c = Get-StorageReliabilityCounter -PhysicalDisk $d -ErrorAction Stop
+        return [ordered]@{
+            temperature = $c.Temperature
+            wear = $c.Wear
+            read_errors_total = $c.ReadErrorsTotal
+            power_on_hours = $c.PowerOnHours
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Get-PnpErrorMeaning {
+    param([int]$Code)
+    switch ($Code) {
+        1 { return "Device not configured correctly" }
+        10 { return "Device cannot start" }
+        12 { return "Not enough free resources" }
+        18 { return "Reinstall drivers" }
+        22 { return "Device disabled" }
+        28 { return "Drivers not installed" }
+        31 { return "Device cannot start (driver issue)" }
+        43 { return "Driver reported failure" }
+        default { return "ConfigManagerErrorCode $Code" }
+    }
+}
+
+function Get-DefaultInterfaceInfo {
+    try {
+        $route = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction Stop | Sort-Object RouteMetric | Select-Object -First 1
+        if (-not $route) { return $null }
+        $ad = Get-NetAdapter -InterfaceIndex $route.ifIndex -ErrorAction SilentlyContinue | Select-Object -First 1
+        return [ordered]@{
+            alias = if ($ad) { $ad.Name } else { $null }
+            description = if ($ad) { $ad.InterfaceDescription } else { $null }
+            interface_index = $route.ifIndex
+            gateway = $route.NextHop
+            link_speed = if ($ad) { $ad.LinkSpeed } else { $null }
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Get-WifiBandFromChannel {
+    param($Channel, $RadioType)
+    if ($Channel -eq $null) { return $null }
+    $ch = [int]$Channel
+    if ($ch -ge 1 -and $ch -le 14) { return "2.4GHz" }
+    if ($ch -ge 32 -and $ch -le 177) { return "5GHz" }
+    if ($ch -ge 1 -and $ch -le 233) { return "6GHz" }
+    return $null
+}
+
+function Get-ShadowStorageInfo {
+    try {
+        $s = @(Get-CimInstance Win32_ShadowStorage -ErrorAction Stop)
+        if ($s.Count -eq 0) { return @() }
+        return @($s | ForEach-Object {
+            [ordered]@{
+                used_gb = [Math]::Round($_.UsedSpace / 1GB, 2)
+                allocated_gb = [Math]::Round($_.AllocatedSpace / 1GB, 2)
+                max_gb = [Math]::Round($_.MaxSpace / 1GB, 2)
+            }
+        })
+    } catch {
+        return $null
+    }
+}
+
+function Get-KnownStorageConsumers {
+    param([int]$TimeBudgetMs = 20000)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $targets = [System.Collections.Generic.List[object]]::new()
+    $add = {
+        param([string]$Path, [string]$Category)
+        if ($sw.ElapsedMilliseconds -gt $TimeBudgetMs) { return }
+        if (-not (Test-Path -LiteralPath $Path)) { return }
+        $info = Get-DirSizeInfo -Path $Path -MaxFiles 20000 -TimeBudgetMs 2500
+        if ($info) {
+            $targets.Add([ordered]@{
+                path = $Path
+                category = $Category
+                size_mb = $info.size_mb
+                truncated = $info.truncated
+            })
+        }
+    }
+    $add.Invoke("C:\Windows\WinSxS", "windows_component_store")
+    $add.Invoke("C:\Windows\Installer", "windows_installer_cache")
+    $add.Invoke("C:\Windows\SoftwareDistribution\Download", "windows_update_cache")
+    $add.Invoke($env:TEMP, "user_temp")
+    $add.Invoke("C:\Windows\Temp", "windows_temp")
+    $add.Invoke((Join-Path $env:LOCALAPPDATA "Google\Chrome\User Data"), "chrome_user_data")
+    $add.Invoke((Join-Path $env:LOCALAPPDATA "Microsoft\Edge\User Data"), "edge_user_data")
+    $add.Invoke((Join-Path $env:USERPROFILE ".cache"), "user_cache")
+    $add.Invoke((Join-Path $env:USERPROFILE ".android\avd"), "android_avd")
+    $add.Invoke((Join-Path $env:USERPROFILE ".codex"), "codex_data")
+    $add.Invoke((Join-Path $env:USERPROFILE ".claude"), "claude_data")
+    $add.Invoke((Join-Path $env:USERPROFILE ".gemini"), "gemini_data")
+    return @($targets | Sort-Object size_mb -Descending)
+}
+
+function Get-RootLargeFiles {
+    $items = @()
+    try {
+        $items = @(Get-ChildItem -LiteralPath "C:\" -Force -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Length -gt 256MB } |
+            Sort-Object Length -Descending |
+            ForEach-Object {
+                [ordered]@{ name = $_.Name; size_gb = [Math]::Round($_.Length / 1GB, 2) }
+            })
+    } catch {}
+    return $items
 }
 
 $isAdmin = $false
@@ -147,7 +553,7 @@ try {
     $isAdmin = $wp.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 } catch {}
 
-$safetyAlerts = New-Object System.Collections.Generic.List[string]
+$safetyAlerts = [System.Collections.Generic.List[string]]::new()
 
 # 1. Hardware, OS, Display & Storage Health
 $probeHardware = Invoke-SafeProbe -Name "hardware_storage" -Block {
@@ -156,6 +562,11 @@ $probeHardware = Invoke-SafeProbe -Name "hardware_storage" -Block {
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
     $batteries = @(Get-CimInstance Win32_Battery)
     $formFactor = if ($batteries.Count -gt 0) { "laptop" } else { "desktop" }
+    $commit = Get-CommitInfo
+    $fastStartup = Get-FastStartupEnabled
+    $osSupport = Get-OsSupportStatus -Caption $os.Caption -Build $os.BuildNumber
+    $doPolicy = Get-DeliveryOptimizationPolicy
+    $batteryHealth = Get-BatteryHealth
 
     $cpuName = [string]$cpu.Name
     $cpuGuardrail = "standard"
@@ -183,6 +594,7 @@ $probeHardware = Invoke-SafeProbe -Name "hardware_storage" -Block {
             max_refresh_hz      = $maxHz
             stuck_at_60hz_warn  = ($curHz -eq 60 -and $maxHz -gt 60)
             resolution          = "$($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)"
+            is_virtual          = ($_.Name -match "Virtual|Oray|GameViewer|Idd|Remote|Basic Render|Parsec|Sunshine")
         }
     })
 
@@ -214,6 +626,7 @@ $probeHardware = Invoke-SafeProbe -Name "hardware_storage" -Block {
                 bus_type      = [string]$_.BusType
                 health_status = [string]$_.HealthStatus
                 size_gb       = [Math]::Round($_.Size / 1GB, 1)
+                reliability   = (Get-StorageReliability -FriendlyName $_.FriendlyName)
             }
         })
     } catch {}
@@ -224,6 +637,7 @@ $probeHardware = Invoke-SafeProbe -Name "hardware_storage" -Block {
             [ordered]@{
                 name       = $_.Name
                 error_code = $_.ConfigManagerErrorCode
+                meaning    = (Get-PnpErrorMeaning -Code ([int]$_.ConfigManagerErrorCode))
             }
         })
     } catch {}
@@ -256,6 +670,14 @@ $probeHardware = Invoke-SafeProbe -Name "hardware_storage" -Block {
             private_mb = [Math]::Round($_.PrivateMemorySize64 / 1MB, 1)
         }
     })
+    $cmdMap = Get-ProcessCommandLines -Pids @($topMem | ForEach-Object { [int]$_.pid })
+    foreach ($item in $topMem) {
+        $details = $cmdMap[[string]$item.pid]
+        if ($details) {
+            $item['command_line'] = $details.command_line
+            $item['executable_path'] = $details.executable_path
+        }
+    }
     $topCpu = @($procs | Sort-Object CPU -Descending | Select-Object -First 10 | ForEach-Object {
         [ordered]@{
             name    = $_.ProcessName
@@ -263,6 +685,7 @@ $probeHardware = Invoke-SafeProbe -Name "hardware_storage" -Block {
             cpu_sec = if ($_.CPU) { [Math]::Round($_.CPU, 1) } else { 0 }
         }
     })
+    $currentCpu = @(Get-CurrentCpuTop -Top 10)
 
     return [ordered]@{
         os_caption          = $os.Caption
@@ -279,6 +702,11 @@ $probeHardware = Invoke-SafeProbe -Name "hardware_storage" -Block {
         last_boot_time      = if ($lastBoot) { $lastBoot.ToString("yyyy-MM-dd HH:mm:ss") } else { $null }
         uptime_hours        = $uptimeHours
         fast_startup_warn   = $fastStartupWarn
+        fast_startup_enabled = $fastStartup
+        os_support          = $osSupport
+        commit              = $commit
+        battery_health      = $batteryHealth
+        delivery_optimization = $doPolicy
         gpus_and_displays   = $gpus
         logical_disks       = $disks
         physical_disks      = $physicalDisks
@@ -288,6 +716,7 @@ $probeHardware = Invoke-SafeProbe -Name "hardware_storage" -Block {
         process_count       = $procs.Count
         top_mem_processes   = $topMem
         top_cpu_processes   = $topCpu
+        current_cpu_top     = $currentCpu
     }
 }
 
@@ -320,6 +749,7 @@ $probeNetwork = Invoke-SafeProbe -Name "network" -Block {
         $route = Get-NetRoute -DestinationPrefix "0.0.0.0/0" | Sort-Object RouteMetric | Select-Object -First 1
         if ($route) { $gateway = $route.NextHop }
     } catch {}
+    $defaultInterface = Get-DefaultInterfaceInfo
 
     $wifiInfo = $null
     try {
@@ -332,9 +762,12 @@ $probeNetwork = Invoke-SafeProbe -Name "network" -Block {
             $rx = if ($wlanText -match "(?:Receive rate|\u63a5\u6536\u901f\u7387).*?:\s*([\d\.]+)") { [double]$matches[1] } else { $null }
             $tx = if ($wlanText -match "(?:Transmit rate|\u4f20\u8f93\u901f\u7387).*?:\s*([\d\.]+)") { [double]$matches[1] } else { $null }
             if ($sig -ne $null -or $chan -ne $null) {
+                $bandRaw = if ($wlanText -match $BandPattern) { $matches[1].Trim() } else { $null }
+                $band = if ($bandRaw) { $bandRaw } else { Get-WifiBandFromChannel -Channel $chan -RadioType $radio }
                 $wifiInfo = [ordered]@{
                     signal_pct  = $sig
                     channel     = $chan
+                    band        = $band
                     radio_type  = $radio
                     rx_mbps     = $rx
                     tx_mbps     = $tx
@@ -355,7 +788,7 @@ $probeNetwork = Invoke-SafeProbe -Name "network" -Block {
             $pingPublic = Measure-PingHost -Target "1.1.1.1" -Count $PingCount -TimeoutMs $PingTimeoutMs
         }
 
-        $dnsTimes = New-Object System.Collections.Generic.List[double]
+        $dnsTimes = [System.Collections.Generic.List[double]]::new()
         $hosts = @("www.baidu.com", "www.qq.com", "github.com", "www.microsoft.com", "www.cloudflare.com")
         foreach ($h in $hosts) {
             $swDns = [System.Diagnostics.Stopwatch]::StartNew()
@@ -368,6 +801,9 @@ $probeNetwork = Invoke-SafeProbe -Name "network" -Block {
             } catch {}
         }
         $dnsStats = Get-StatsFromNumbers -Values ($dnsTimes.ToArray())
+        if ($dnsStats) {
+            $dnsStats['cache_note'] = "OS resolver cache may make this a cache-hit measurement."
+        }
     }
 
     $vpnAdapters = @($adapters | Where-Object {
@@ -385,17 +821,18 @@ $probeNetwork = Invoke-SafeProbe -Name "network" -Block {
     $bufferbloat = $null
     if (-not $SkipNetwork -and -not $SkipBufferbloat) {
         try {
-            $probeUrl = "https://speed.cloudflare.com/__down?bytes=4000000"
+            $probeUrl = "https://speed.cloudflare.com/__down?bytes=$BufferbloatBytes"
             $wc = New-Object System.Net.WebClient
-            $wc.Headers.Add("User-Agent", "zxyzx-device-boost/3.0")
+            $wc.Headers.Add("User-Agent", "zxyzx-device-boost/3.2")
             $dlTask = $wc.DownloadDataTaskAsync($probeUrl)
-            Start-Sleep -Milliseconds 250
+            Start-Sleep -Milliseconds 100
             $loadedGw = if ($gateway) { Measure-PingHost -Target $gateway -Count 4 -TimeoutMs $PingTimeoutMs } else { $null }
             $loadedPub = Measure-PingHost -Target "223.5.5.5" -Count 4 -TimeoutMs $PingTimeoutMs
             if ($loadedPub.received -eq 0) {
                 $loadedPub = Measure-PingHost -Target "1.1.1.1" -Count 4 -TimeoutMs $PingTimeoutMs
             }
-            if (-not $dlTask.IsCompleted) { $wc.CancelAsync() }
+            $completedDuringPing = $dlTask.IsCompleted
+            if (-not $completedDuringPing) { $wc.CancelAsync() }
             $wc.Dispose()
 
             $deltaPub = $null
@@ -409,11 +846,21 @@ $probeNetwork = Invoke-SafeProbe -Name "network" -Block {
                 elseif ($deltaPub -lt 100) { $grade = "C" }
                 else { $grade = "D" }
             }
+            $confidence = "high"
+            if ($vpnProxyDetected) { $confidence = "low" }
+            if ($completedDuringPing) { $confidence = "low" }
+            $bbNote = "Loaded ping is measured while a $([Math]::Round($BufferbloatBytes / 1MB, 1)) MB download runs."
+            if ($completedDuringPing) { $bbNote = $bbNote + " Download finished before the pings; result may understate bufferbloat." }
+            if ($vpnProxyDetected) { $bbNote = $bbNote + " VPN/proxy detected; result is reference-only." }
             $bufferbloat = [ordered]@{
                 loaded_ping_gateway = $loadedGw
                 loaded_ping_public  = $loadedPub
                 delta_public_ms     = $deltaPub
                 grade               = $grade
+                confidence          = $confidence
+                payload_bytes       = $BufferbloatBytes
+                download_completed_during_ping = $completedDuringPing
+                note                = $bbNote
             }
         } catch {
             $bufferbloat = [ordered]@{ status = "unavailable"; error = $_.Exception.Message }
@@ -423,6 +870,7 @@ $probeNetwork = Invoke-SafeProbe -Name "network" -Block {
     return [ordered]@{
         active_adapters         = $adapters
         default_gateway         = $gateway
+        default_interface       = $defaultInterface
         fast_ethernet_100m_trap = $fastEthernetTrap
         vpn_proxy_detected      = $vpnProxyDetected
         vpn_adapters            = $vpnAdapters
@@ -443,28 +891,70 @@ $probeBrowsers = Invoke-SafeProbe -Name "browsers" -Block {
         @{ key = "chrome"; proc = "chrome"; userData = Join-Path $env:LOCALAPPDATA "Google\Chrome\User Data" },
         @{ key = "edge";   proc = "msedge"; userData = Join-Path $env:LOCALAPPDATA "Microsoft\Edge\User Data" }
     )
+    $knownAdblockIds = @(
+        "cjpalhdlnbpafiamejdnhcphjbkeiagm",
+        "gighmmpiobklfepjocnamgkkbiglidom",
+        "cfhdojbkjhnklbpkdaibdccddilifddb",
+        "flliilndjeohchalpbbcdekjklbdgfkk",
+        "mlomiejdfkolichcflejclcbmpeaniij"
+    )
+    $resolveExtName = {
+        param($manifestObj, $extId, $versionDir)
+        $n = [string]$manifestObj.name
+        if ($n -and $n -notmatch "^__MSG_") { return $n }
+        $msgKey = $null
+        if ($n -match "^__MSG_(.+)__$") { $msgKey = $matches[1] }
+        $locales = [System.Collections.Generic.List[string]]::new()
+        if ($manifestObj.default_locale) { $locales.Add([string]$manifestObj.default_locale) }
+        foreach ($loc in @("en", "en_US", "zh_CN", "zh", "zh_TW")) { $locales.Add($loc) }
+        foreach ($loc in $locales) {
+            $mf = Join-Path $versionDir ("_locales\" + $loc + "\messages.json")
+            if (-not (Test-Path -LiteralPath $mf)) { continue }
+            try {
+                $msgs = Get-Content -LiteralPath $mf -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($msgKey) {
+                    $prop = $msgs.PSObject.Properties | Where-Object { $_.Name -eq $msgKey } | Select-Object -First 1
+                    if ($prop -and $prop.Value.message) { return [string]$prop.Value.message }
+                }
+            } catch {}
+        }
+        return $extId
+    }
     foreach ($t in $targets) {
         $ps = @(Get-Process -Name $t.proc -ErrorAction SilentlyContinue)
         $totalWsMB = [Math]::Round((($ps | Measure-Object WorkingSet64 -Sum).Sum) / 1MB, 1)
         $totalPrivMB = [Math]::Round((($ps | Measure-Object PrivateMemorySize64 -Sum).Sum) / 1MB, 1)
 
+        $profiles = @()
+        if (Test-Path -LiteralPath $t.userData) {
+            $profiles = @(Get-ChildItem -LiteralPath $t.userData -Directory -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -eq "Default" -or $_.Name -like "Profile *" } |
+                Select-Object -ExpandProperty Name)
+        }
+        if ($profiles.Count -eq 0) { $profiles = @("Default") }
+
         $caches = [ordered]@{}
         if (Test-Path -LiteralPath $t.userData) {
-            $cacheDirs = @(
-                @{ name = "GrShaderCache";     rel = "GrShaderCache" },
-                @{ name = "ShaderCache";       rel = "ShaderCache" },
-                @{ name = "GraphiteDawnCache"; rel = "GraphiteDawnCache" },
-                @{ name = "Default_Cache";     rel = "Default\Cache" },
-                @{ name = "Default_CodeCache"; rel = "Default\Code Cache" },
-                @{ name = "Default_GPUCache";  rel = "Default\GPUCache" }
-            )
-            foreach ($cd in $cacheDirs) {
-                $full = Join-Path $t.userData $cd.rel
+            foreach ($rel in @("GrShaderCache", "ShaderCache", "GraphiteDawnCache")) {
+                $full = Join-Path $t.userData $rel
                 if (Test-Path -LiteralPath $full) {
-                    $caches[$cd.name] = Get-DirSizeMB -Path $full -MaxFiles 10000
+                    $caches[$rel] = Get-DirSizeMB -Path $full -MaxFiles 10000
+                }
+            }
+            foreach ($prof in $profiles) {
+                foreach ($cd in @(
+                    @{ name = "Cache"; rel = "Cache" },
+                    @{ name = "CodeCache"; rel = "Code Cache" },
+                    @{ name = "GPUCache"; rel = "GPUCache" }
+                )) {
+                    $full = Join-Path $t.userData (Join-Path $prof $cd.rel)
+                    if (Test-Path -LiteralPath $full) {
+                        $caches[($prof + "_" + $cd.name)] = Get-DirSizeMB -Path $full -MaxFiles 10000
+                    }
                 }
             }
         }
+
         $procBreakdown = [ordered]@{ browser = 0; gpu_process = 0; renderer = 0; utility = 0; other = 0 }
         try {
             $cimProcs = @(Get-CimInstance Win32_Process -Filter ("Name='" + $t.proc + ".exe'") -ErrorAction SilentlyContinue)
@@ -478,27 +968,30 @@ $probeBrowsers = Invoke-SafeProbe -Name "browsers" -Block {
             }
         } catch {}
 
-        $extNames = New-Object System.Collections.Generic.List[string]
-        $adblockMatches = New-Object System.Collections.Generic.List[string]
-        $extRoot = Join-Path $t.userData "Default\Extensions"
-        if (Test-Path -LiteralPath $extRoot) {
+        $extNames = [System.Collections.Generic.List[string]]::new()
+        $extSizes = [System.Collections.Generic.List[object]]::new()
+        $adblockMatches = [System.Collections.Generic.List[string]]::new()
+        $seenIds = @{}
+        foreach ($prof in $profiles) {
+            $extRoot = Join-Path $t.userData (Join-Path $prof "Extensions")
+            if (-not (Test-Path -LiteralPath $extRoot)) { continue }
             try {
-                Get-ChildItem -LiteralPath $extRoot -Directory -ErrorAction SilentlyContinue | Select-Object -First 60 | ForEach-Object {
+                Get-ChildItem -LiteralPath $extRoot -Directory -ErrorAction SilentlyContinue | Select-Object -First 80 | ForEach-Object {
+                    $extId = $_.Name
+                    if ($seenIds.ContainsKey($extId)) { return }
+                    $seenIds[$extId] = $true
                     $verDir = Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
                     if ($verDir) {
                         $mf = Join-Path $verDir.FullName "manifest.json"
                         if (Test-Path -LiteralPath $mf) {
                             try {
                                 $mObj = Get-Content -LiteralPath $mf -Raw -Encoding UTF8 | ConvertFrom-Json
-                                $n = [string]$mObj.name
-                                if ($n -and $n -notmatch "^__MSG_") {
-                                    $extNames.Add($n)
-                                    if ($n -match "AdBlock|Adblock|uBlock|AdGuard|Ghostery|Privacy Badger") {
-                                        $adblockMatches.Add($n)
-                                    }
-                                } else {
-                                    $extNames.Add($_.Name)
-                                }
+                                $n = & $resolveExtName $mObj $extId $verDir.FullName
+                                $extNames.Add($n)
+                                $sz = Get-DirSizeMB -Path $verDir.FullName -MaxFiles 5000
+                                $extSizes.Add([ordered]@{ id = $extId; name = $n; profile = $prof; size_mb = $sz })
+                                $isAdblock = ($knownAdblockIds -contains $extId) -or ($n -match "AdBlock|Adblock|uBlock|AdGuard|Ghostery|Privacy Badger")
+                                if ($isAdblock) { $adblockMatches.Add($n) }
                             } catch {}
                         }
                     }
@@ -511,12 +1004,21 @@ $probeBrowsers = Invoke-SafeProbe -Name "browsers" -Block {
             process_breakdown      = $procBreakdown
             total_ws_mb            = $totalWsMB
             total_priv_mb          = $totalPrivMB
+            profiles               = $profiles
             caches_mb              = $caches
             installed_extensions   = $extNames.Count
             extension_sample       = @($extNames | Select-Object -First 20)
-            adblockers_detected    = @($adblockMatches)
-            duplicate_adblock_warn = ($adblockMatches.Count -ge 2)
+            extension_sizes_mb     = @($extSizes | Sort-Object size_mb -Descending | Select-Object -First 15)
+            adblockers_detected    = @($adblockMatches | Select-Object -Unique)
+            duplicate_adblock_warn = ((@($adblockMatches | Select-Object -Unique)).Count -ge 2)
         }
+    }
+    $wv = @(Get-Process -Name "msedgewebview2" -ErrorAction SilentlyContinue)
+    $result["webview2"] = [ordered]@{
+        process_count = $wv.Count
+        total_ws_mb = [Math]::Round((($wv | Measure-Object WorkingSet64 -Sum).Sum) / 1MB, 1)
+        total_priv_mb = [Math]::Round((($wv | Measure-Object PrivateMemorySize64 -Sum).Sum) / 1MB, 1)
+        note = "WebView2 / embedded Chromium processes; counted separately from Chrome and Edge."
     }
     return $result
 }
@@ -540,15 +1042,19 @@ $probeInput = Invoke-SafeProbe -Name "input_stutter" -Block {
             leak_warn = ($_.HandleCount -ge 10000)
         }
     })
+    $dpcIsr = if (-not $SkipDpc) { Get-DpcIsrSample } else { $null }
     return [ordered]@{
         overlay_or_hook_suspects = $suspects
         top_handle_processes     = $topHandles
+        dpc_isr                  = $dpcIsr
+        note                     = "Overlay processes are heuristic suspects, not a direct measurement of input latency."
     }
 }
 
 # 5. Startup Items & Non-Microsoft Scheduled Tasks
 $probeStartup = Invoke-SafeProbe -Name "startup_tasks" -Block {
-    $runItems = New-Object System.Collections.Generic.List[object]
+    $approvedMap = Get-StartupApprovedMap
+    $runItems = [System.Collections.Generic.List[object]]::new()
     $regPaths = @(
         @{ scope = "HKCU"; path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" },
         @{ scope = "HKLM"; path = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run" }
@@ -558,40 +1064,62 @@ $probeStartup = Invoke-SafeProbe -Name "startup_tasks" -Block {
             $props = Get-ItemProperty -LiteralPath $rp.path
             foreach ($p in $props.PSObject.Properties) {
                 if ($p.Name -notmatch "^PS(Path|ParentPath|ChildName|Drive|Provider)$") {
+                    $approved = $null
+                    if ($rp.scope -eq "HKCU" -and $approvedMap.ContainsKey($p.Name)) {
+                        $approved = [bool]$approvedMap[$p.Name]
+                    }
                     $runItems.Add([ordered]@{
-                        scope   = $rp.scope
-                        name    = $p.Name
-                        command = [string]$p.Value
+                        scope    = $rp.scope
+                        name     = $p.Name
+                        command  = [string]$p.Value
+                        approved = $approved
                     })
                 }
             }
         }
     }
 
+    $startupFolders = @(Get-StartupFolderItems)
+
     $tasks = @()
+    $msTasks = @()
+    $truncated = $false
     try {
-        $tasks = @(Get-ScheduledTask | Where-Object {
-            $_.State -eq "Ready" -and $_.TaskPath -notlike "\Microsoft\Windows\*"
-        } | Select-Object -First 40 | ForEach-Object {
+        $allTasks = @(Get-ScheduledTask -ErrorAction Stop)
+        $msTasks = @($allTasks | Where-Object { $_.TaskPath -like "\Microsoft\*" })
+        $nonMs = @($allTasks | Where-Object { $_.TaskPath -notlike "\Microsoft\*" })
+        if ($nonMs.Count -gt 100) { $truncated = $true }
+        $tasks = @($nonMs | Select-Object -First 100 | ForEach-Object {
             [ordered]@{
-                path   = $_.TaskPath
-                name   = $_.TaskName
-                author = $_.Author
+                path     = $_.TaskPath
+                name     = $_.TaskName
+                author   = $_.Author
+                state    = [string]$_.State
+                enabled  = ($_.State -ne "Disabled")
+                triggers = @($_.Triggers | ForEach-Object {
+                    ([string]$_.CimClass.CimClassName) -replace "^MSFT_Task", ""
+                } | Select-Object -Unique)
             }
         })
     } catch {}
 
+    $disabledCount = @($runItems | Where-Object { $_.approved -eq $false }).Count
     return [ordered]@{
-        registry_run_count      = $runItems.Count
-        registry_run_items      = $runItems
-        third_party_tasks_count = $tasks.Count
-        third_party_tasks       = $tasks
+        registry_run_count        = $runItems.Count
+        registry_run_items        = $runItems
+        startup_folder_count      = $startupFolders.Count
+        startup_folders           = $startupFolders
+        third_party_tasks_count   = $tasks.Count
+        third_party_tasks         = $tasks
+        microsoft_tasks_count     = $msTasks.Count
+        tasks_truncated           = $truncated
+        disabled_run_items_count  = $disabledCount
     }
 }
 
-# 6. Pagefile & Reclaimable Temp Storage
+# 6. Pagefile, Reclaimable Temp Storage, and Space Consumers
 $probeStorage = Invoke-SafeProbe -Name "storage_pagefile" -Block {
-    $pagefiles = @(Get-CimInstance Win32_PageFileUsage | ForEach-Object {
+    $pagefileUsage = @(Get-CimInstance Win32_PageFileUsage | ForEach-Object {
         [ordered]@{
             name              = $_.Name
             allocated_base_mb = $_.AllocatedBaseSize
@@ -599,31 +1127,132 @@ $probeStorage = Invoke-SafeProbe -Name "storage_pagefile" -Block {
             peak_usage_mb     = $_.PeakUsage
         }
     })
-    $userTempMB = Get-DirSizeMB -Path $env:TEMP -MaxFiles 10000
-    $winTempMB  = Get-DirSizeMB -Path "C:\Windows\Temp" -MaxFiles 10000
-    return [ordered]@{
-        pagefiles         = $pagefiles
-        user_temp_mb      = $userTempMB
-        windows_temp_mb   = $winTempMB
+    $pagefileSettings = @(Get-CimInstance Win32_PageFileSetting | ForEach-Object {
+        [ordered]@{
+            name         = $_.Name
+            initial_mb   = $_.InitialSize
+            maximum_mb   = $_.MaximumSize
+        }
+    })
+    $rebootRequired = $false
+    $mismatches = [System.Collections.Generic.List[object]]::new()
+    foreach ($s in $pagefileSettings) {
+        $drive = ([string]$s.name).Substring(0, 2).ToUpper()
+        $u = $pagefileUsage | Where-Object { ([string]$_.name).ToUpper().StartsWith($drive) } | Select-Object -First 1
+        if (-not $u) {
+            $rebootRequired = $true
+            $mismatches.Add([ordered]@{ drive = $drive; configured_initial_mb = $s.initial_mb; allocated_mb = $null })
+        } elseif ([int]$s.initial_mb -gt 0 -and [int]$s.initial_mb -gt ([int]$u.allocated_base_mb * 1.05)) {
+            $rebootRequired = $true
+            $mismatches.Add([ordered]@{ drive = $drive; configured_initial_mb = $s.initial_mb; allocated_mb = $u.allocated_base_mb })
+        }
     }
+    $tempInfo = Get-TempReclaimableInfo -Path $env:TEMP
+    $winTempMB = Get-DirSizeMB -Path "C:\Windows\Temp" -MaxFiles 10000
+    $recycleMB = Get-DirSizeMB -Path 'C:\$Recycle.Bin' -MaxFiles 5000
+    $volumeMap = [ordered]@{
+        temp = [ordered]@{
+            path = $env:TEMP
+            drive = [System.IO.Path]::GetPathRoot($env:TEMP)
+        }
+        backup_root = [ordered]@{
+            path = (Join-Path $env:USERPROFILE "PCOpt-Backup")
+            drive = [System.IO.Path]::GetPathRoot((Join-Path $env:USERPROFILE "PCOpt-Backup"))
+        }
+        pagefiles = @($pagefileSettings | ForEach-Object { [System.IO.Path]::GetPathRoot($_.name) })
+    }
+    $spaceConsumers = @()
+    if (-not $SkipStorageScan) {
+        $spaceConsumers = @(Get-KnownStorageConsumers -TimeBudgetMs 25000)
+    }
+    return [ordered]@{
+        pagefiles                   = $pagefileUsage
+        pagefile_settings           = $pagefileSettings
+        pagefile_reboot_required    = $rebootRequired
+        pagefile_mismatches         = $mismatches
+        user_temp_mb                = if ($tempInfo) { $tempInfo.total_mb } else { $null }
+        user_temp_reclaimable_mb    = if ($tempInfo) { $tempInfo.reclaimable_mb } else { $null }
+        user_temp_reclaimable_files = if ($tempInfo) { $tempInfo.reclaimable_files } else { $null }
+        user_temp_truncated         = if ($tempInfo) { $tempInfo.truncated } else { $null }
+        windows_temp_mb             = $winTempMB
+        recycle_bin_mb              = $recycleMB
+        root_large_files            = @(Get-RootLargeFiles)
+        shadow_storage              = @(Get-ShadowStorageInfo)
+        volume_map                  = $volumeMap
+        known_space_consumers       = $spaceConsumers
+    }
+}
+
+function Get-RiskAlerts {
+    param($Hw, $Net, $Startup, $Storage)
+    $alerts = [System.Collections.Generic.List[object]]::new()
+    $add = {
+        param([string]$Level, [string]$Code, [string]$Message)
+        $alerts.Add([ordered]@{ level = $Level; code = $Code; message = $Message })
+    }
+    $c = @($Hw.logical_disks) | Where-Object { $_.drive -eq "C:" } | Select-Object -First 1
+    if ($c) {
+        if ([double]$c.free_pct -lt 5) {
+            & $add "critical" "c_drive_critical" ("C: free space is {0}% ({1} GB); stop and free space first." -f $c.free_pct, $c.free_gb)
+        } elseif ([double]$c.free_pct -lt 10) {
+            & $add "warning" "c_drive_low" ("C: free space is {0}% ({1} GB); cleanup is recommended." -f $c.free_pct, $c.free_gb)
+        }
+    }
+    if ($Hw.commit) {
+        if ([double]$Hw.commit.free_gb -lt 0.5 -or [double]$Hw.commit.free_pct -lt 3) {
+            & $add "critical" "commit_critical" ("Commit charge is nearly exhausted: {0} GB free ({1}%). Close unused apps and reboot." -f $Hw.commit.free_gb, $Hw.commit.free_pct)
+        } elseif ([double]$Hw.commit.free_gb -lt 1.5 -or [double]$Hw.commit.free_pct -lt 8) {
+            & $add "warning" "commit_low" ("Commit charge is low: {0} GB free ({1}%)." -f $Hw.commit.free_gb, $Hw.commit.free_pct)
+        }
+    }
+    if ($Hw.ram_used_pct -ne $null -and [double]$Hw.ram_used_pct -ge 90) {
+        & $add "warning" "ram_high" ("Physical memory usage is {0}%; close unused background apps." -f $Hw.ram_used_pct)
+    }
+    if ($Storage.pagefile_reboot_required) {
+        & $add "warning" "pagefile_reboot_required" "A pagefile is configured larger than its current allocation; reboot to apply it."
+    }
+    if ($Hw.os_support -and $Hw.os_support.status -eq "eol") {
+        & $add "warning" "os_eol" $Hw.os_support.note
+    }
+    if ($Hw.battery_health -and $Hw.battery_health.wear_pct -ne $null -and [double]$Hw.battery_health.wear_pct -ge 30) {
+        & $add "warning" "battery_wear" ("Battery wear is {0}%; runtime may be reduced." -f $Hw.battery_health.wear_pct)
+    }
+    if ($Startup -and [int]$Startup.third_party_tasks_count -gt 20) {
+        & $add "info" "startup_tasks_many" ("{0} non-Microsoft scheduled tasks are registered; review them with the user." -f $Startup.third_party_tasks_count)
+    }
+    if ($Hw.fast_startup_warn) {
+        & $add "info" "long_uptime" ("System uptime is {0} hours; a full restart is recommended." -f $Hw.uptime_hours)
+    }
+    if ($Net -and $Net.bufferbloat -and $Net.bufferbloat.confidence -eq "low") {
+        & $add "info" "bufferbloat_low_confidence" "Bufferbloat result has low confidence (short download or VPN/proxy)."
+    }
+    return $alerts
 }
 
 $swTotal.Stop()
 
+$riskAlerts = @()
+try {
+    $riskAlerts = @(Get-RiskAlerts -Hw $probeHardware.data -Net $probeNetwork.data -Startup $probeStartup.data -Storage $probeStorage.data)
+} catch {}
+
 $report = [ordered]@{
     meta = [ordered]@{
         tool              = "zxyzx-device-boost/win-audit"
-        version           = "3.0.0"
+        version           = "3.2.0"
+        schema_version    = "3.2"
         timestamp         = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ssK")
         ps_version        = $PSVersionTable.PSVersion.ToString()
         is_admin          = $isAdmin
         scenario          = $Scenario
         total_duration_ms = [int]$swTotal.ElapsedMilliseconds
+        os_eol            = if ($probeHardware.data.os_support) { ($probeHardware.data.os_support.status -eq "eol") } else { $null }
     }
     safety_stop = [ordered]@{
         triggered = ($safetyAlerts.Count -gt 0)
         alerts    = $safetyAlerts
     }
+    risk_alerts = $riskAlerts
     admin_required_notes = @(
         if (-not $isAdmin) { "Running as standard user: System GPU EventLog count and some USB power-management checks may be restricted; all core probes remain valid." }
     )

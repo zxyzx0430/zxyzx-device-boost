@@ -67,34 +67,98 @@ def compare_windows(b, a):
     bst, ast = bp.get("startup_tasks", {}).get("data") or {}, ap.get("startup_tasks", {}).get("data") or {}
     bdsk, adsk = bp.get("storage_pagefile", {}).get("data") or {}, ap.get("storage_pagefile", {}).get("data") or {}
 
+    def disk(data, letter):
+        for d in data.get("logical_disks") or []:
+            if str(d.get("drive", "")).upper().startswith(letter.upper()):
+                return d
+        return {}
+
+    def sum_browser_cache(br_data):
+        if not isinstance(br_data, dict):
+            return None
+        total = 0.0
+        found = False
+        for key in ("chrome", "edge"):
+            entry = br_data.get(key)
+            if isinstance(entry, dict) and isinstance(entry.get("caches_mb"), dict):
+                for v in entry["caches_mb"].values():
+                    if isinstance(v, (int, float)):
+                        total += v
+                        found = True
+        return round(total, 1) if found else None
+
     def sum_browser_ws(br_data):
         if not isinstance(br_data, dict):
             return None
-        vals = [v.get("total_ws_mb") for v in br_data.values() if isinstance(v, dict) and isinstance(v.get("total_ws_mb"), (int, float))]
+        vals = [
+            br_data.get(k, {}).get("total_ws_mb")
+            for k in ("chrome", "edge")
+            if isinstance(br_data.get(k), dict)
+            and isinstance(br_data[k].get("total_ws_mb"), (int, float))
+        ]
         return round(sum(vals), 1) if vals else None
 
-    def count_startup(st_data):
+    def webview2_ws(br_data):
+        entry = (br_data or {}).get("webview2") or {}
+        v = entry.get("total_ws_mb")
+        return v if isinstance(v, (int, float)) else None
+
+    def count_startup(st_data, count_key, list_key, legacy_key=None):
         if not isinstance(st_data, dict):
             return None
-        total = 0
-        found = False
-        for k in ("run_keys", "startup_folders", "non_ms_tasks"):
-            if isinstance(st_data.get(k), list):
-                total += len(st_data[k])
-                found = True
-        return total if found else None
+        if isinstance(st_data.get(count_key), (int, float)):
+            return int(st_data[count_key])
+        for key in (list_key, legacy_key):
+            if key and isinstance(st_data.get(key), list):
+                return len(st_data[key])
+        return None
+
+    def dns_median(net):
+        obj = (net or {}).get("dns_latency_ms") or {}
+        for key in ("median_ms", "median"):
+            if isinstance(obj.get(key), (int, float)):
+                return obj[key]
+        return None
+
+    def pagefile(dsk, letter):
+        for p in dsk.get("pagefiles") or []:
+            if str(p.get("name", "")).upper().startswith(letter.upper()):
+                return p
+        return {}
+
+    bC, aC = disk(bhw, "C:"), disk(ahw, "C:")
+    bD, aD = disk(bhw, "D:"), disk(ahw, "D:")
+    bpf, apf = pagefile(bdsk, "D:"), pagefile(adsk, "D:")
+    bcommit, acommit = bhw.get("commit") or {}, ahw.get("commit") or {}
+    bbattery, abattery = bhw.get("battery_health") or {}, ahw.get("battery_health") or {}
 
     rows = [
+        ("C 盘剩余空间", bC.get("free_gb"), aC.get("free_gb"), "GB", False),
+        ("C 盘剩余比例", bC.get("free_pct"), aC.get("free_pct"), "%", False),
+        ("D 盘剩余空间", bD.get("free_gb"), aD.get("free_gb"), "GB", False),
         ("内存占用率", bhw.get("ram_used_pct"), ahw.get("ram_used_pct"), "%", True),
         ("可用内存", bhw.get("ram_free_gb"), ahw.get("ram_free_gb"), "GB", False),
+        ("提交内存剩余", bcommit.get("free_gb"), acommit.get("free_gb"), "GB", False),
+        ("提交内存剩余比例", bcommit.get("free_pct"), acommit.get("free_pct"), "%", False),
         ("活跃进程数", bhw.get("process_count"), ahw.get("process_count"), "个", True),
         ("7天 GPU 驱动错误", bhw.get("gpu_error_events_7d"), ahw.get("gpu_error_events_7d"), "次", True),
+        ("HKCU/HKLM Run 启动项", count_startup(bst, "registry_run_count", "registry_run_items", "run_keys"), count_startup(ast, "registry_run_count", "registry_run_items", "run_keys"), "项", True),
+        ("启动文件夹项", count_startup(bst, "startup_folder_count", "startup_folders"), count_startup(ast, "startup_folder_count", "startup_folders"), "项", True),
+        ("非微软计划任务", count_startup(bst, "third_party_tasks_count", "third_party_tasks", "non_ms_tasks"), count_startup(ast, "third_party_tasks_count", "third_party_tasks", "non_ms_tasks"), "项", True),
+        ("用户临时目录总大小", bdsk.get("user_temp_mb"), adsk.get("user_temp_mb"), "MB", True),
+        ("临时目录可回收 (24h+)", bdsk.get("user_temp_reclaimable_mb"), adsk.get("user_temp_reclaimable_mb"), "MB", True),
+        ("浏览器缓存合计", sum_browser_cache(bbr), sum_browser_cache(abr), "MB", True),
+        ("Chrome/Edge 内存 (WS)", sum_browser_ws(bbr), sum_browser_ws(abr), "MB", True),
+        ("WebView2 内存 (WS)", webview2_ws(bbr), webview2_ws(abr), "MB", True),
         ("网关 Ping 中位数", (bnet.get("ping_gateway") or {}).get("median_ms"), (anet.get("ping_gateway") or {}).get("median_ms"), "ms", True),
         ("外网 Ping 中位数", (bnet.get("ping_public") or {}).get("median_ms"), (anet.get("ping_public") or {}).get("median_ms"), "ms", True),
-        ("DNS 解析中位数", (bnet.get("dns_latency_ms") or {}).get("median_ms"), (anet.get("dns_latency_ms") or {}).get("median_ms"), "ms", True),
-        ("浏览器总内存 (WS)", sum_browser_ws(bbr), sum_browser_ws(abr), "MB", True),
-        ("开机启动/非微软计划任务", count_startup(bst), count_startup(ast), "项", True),
-        ("用户临时目录大小", bdsk.get("user_temp_mb"), adsk.get("user_temp_mb"), "MB", True),
+        ("DNS 解析中位数", dns_median(bnet), dns_median(anet), "ms", True),
+        ("Bufferbloat 增量", (bnet.get("bufferbloat") or {}).get("delta_public_ms"), (anet.get("bufferbloat") or {}).get("delta_public_ms"), "ms", True),
+        ("Wi-Fi 信号", (bnet.get("wifi") or {}).get("signal_pct"), (anet.get("wifi") or {}).get("signal_pct"), "%", False),
+        ("Wi-Fi 链路速率", (bnet.get("wifi") or {}).get("rx_mbps"), (anet.get("wifi") or {}).get("rx_mbps"), "Mbps", False),
+        ("D 盘页面文件分配", bpf.get("allocated_base_mb"), apf.get("allocated_base_mb"), "MB", False),
+        ("D 盘页面文件已用", bpf.get("current_usage_mb"), apf.get("current_usage_mb"), "MB", True),
+        ("电池损耗", bbattery.get("wear_pct"), abattery.get("wear_pct"), "%", True),
     ]
     return rows
 
@@ -146,6 +210,15 @@ def main():
         warnings.append(f"测试场景不一致: before={(b.get('meta') or {}).get('scenario')} vs after={(a.get('meta') or {}).get('scenario')}")
     if (b.get("safety_stop") or {}).get("triggered") or (a.get("safety_stop") or {}).get("triggered") or (b.get("safety") or {}).get("safety_stop") or (a.get("safety") or {}).get("safety_stop"):
         warnings.append("检测到 Safety Stop 硬件/温控告警，请先排查硬件安全问题。")
+    for doc in (b, a):
+        for alert in doc.get("risk_alerts") or []:
+            if isinstance(alert, dict) and alert.get("level") == "warning":
+                msg = f"[{alert.get('code')}] {alert.get('message')}"
+                if msg not in warnings:
+                    warnings.append(msg)
+    bb = ((b.get("network") or {}).get("data") or {}).get("bufferbloat") or {}
+    if bb.get("confidence") == "low":
+        warnings.append("Bufferbloat 采样置信度低，增量只能作为方向性参考。")
 
     if "win-audit" in b_tool:
         rows = compare_windows(b, a)

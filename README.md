@@ -1,4 +1,4 @@
-# zxyzx-device-boost (v2.0)
+# zxyzx-device-boost (v3.2)
 
 面向 **Windows 10 / 11**、**Android（免 Root / ADB）** 与 **macOS（Apple Silicon / Intel）** 的全平台「确定性只读体检脚本 + 分级确认 + 双重回滚」设备优化 Skill 与提示词仓库。
 
@@ -6,7 +6,7 @@
 
 ## 为什么是“工程级 Skill”，而不是普通优化提示词？
 
-| 对比项 | 网上常见的纯文本优化提示词 | `zxyzx-device-boost` v2.0 |
+| 对比项 | 网上常见的纯文本优化提示词 | `zxyzx-device-boost` v3.2 |
 | --- | --- | --- |
 | **体检方式** | AI 现场瞎拼 20～30 条命令，慢、烧 Token、易报错 | 内置 **4 个确定性只读体检脚本**（`scripts/*-audit.*`），10 秒一次采完 6 维 JSON，零命令幻觉 |
 | **硬件安全急停** | 只管硬跑，不管硬件坏没坏 | 内置 **Safety Stop**：SSD SMART 异常、手机 >=45°C/鼓包、C 盘 <5% 立刻叫停优先保数据 |
@@ -28,9 +28,9 @@
 ### 方式二：打开即一键复制提示词（零安装）
 | 平台 | 一键复制入口 | 标准 Skill 源码 | 确定性只读体检脚本 |
 | --- | --- | --- | --- |
-| **Windows 10 / 11** | [`windows/PROMPT.md`](./windows/PROMPT.md) | [`skills/win-boost/SKILL.md`](./skills/win-boost/SKILL.md) | [`scripts/win-audit.ps1`](./scripts/win-audit.ps1) |
+| **Windows 10 / 11** | [`windows/PROMPT.md`](./windows/PROMPT.md) | [`skills/win-boost/SKILL.md`](./skills/win-boost/SKILL.md) | [`scripts/win-audit.ps1`](./scripts/win-audit.ps1) / [`scripts/win-plan.ps1`](./scripts/win-plan.ps1) |
 | **Android（免 Root）** | [`android/PROMPT.md`](./android/PROMPT.md) | [`skills/android-boost/SKILL.md`](./skills/android-boost/SKILL.md) | [`scripts/android-audit.ps1`](./scripts/android-audit.ps1) / [`android-audit.sh`](./scripts/android-audit.sh) |
-| **macOS** | [`mac/PROMPT.md`](./mac/PROMPT.md) | [`skills/mac-boost/SKILL.md`](./skills/mac-boost/SKILL.md) | [`scripts/mac-audit.sh` / `scripts/compare-audit.py`（自动比对 `before.json` 与 `after.json` 生成实测对比表）`](./scripts/mac-audit.sh` / `scripts/compare-audit.py`（自动比对 `before.json` 与 `after.json` 生成实测对比表）`) |
+| **macOS** | [`mac/PROMPT.md`](./mac/PROMPT.md) | [`skills/mac-boost/SKILL.md`](./skills/mac-boost/SKILL.md) | [`scripts/mac-audit.sh`](./scripts/mac-audit.sh) / [`scripts/compare-audit.py`](./scripts/compare-audit.py) |
 
 ## Android 端 3 步极简准备（支持 USB 线或 Android 11+ 免线无线调试）
 
@@ -61,6 +61,15 @@
 MIT
 
 
+## v3.2 正确性、回滚与产品化升级
+- **审计准确性**：新增提交内存（commit）、页面文件配置 vs 实际分配、TEMP 24h+ 可回收量、Windows 10 EOL、电池损耗、DPC/ISR、当前 CPU Top、WebView2 进程组；启动项与计划任务分开统计，`\Microsoft\*` 不再计入第三方任务。
+- **白名单扩容**：动作从 5 个扩展到 9 个（WIN-01…WIN-09），新增 DISM 分析/分析后清理、用户点名计划任务、已知 updater/旧运行时缓存；`-ListActions` 标注管理员、可回滚、重启与预期收益。
+- **回滚安全**：每次运行写唯一 manifest + `latest-rollback-manifest.json`，不再覆盖旧记录；网络看门狗支持 ICMP + TCP 443 与延迟阈值；DISM 分析失败或 0 可回收包时绝不清理。
+- **新工具**：`win-plan.ps1` 从审计 JSON 生成建议动作与人工项；`win-verify.ps1` 按 manifest 核对注册表、计划任务与删除路径。
+- **对比与报告**：两个对比器与 HTML 报告改用实际 schema，覆盖磁盘/提交内存/启动项/TEMP 可回收量/WebView2/页面文件；修复 DNS 与启动项长期显示 `N/A`/`0` 的问题。
+- **安装包**：`install-skills.ps1/.sh` 现在把 `scripts/` 与 `references/` 一并装入每个 skill，安装前备份旧目录，`all` 包含 Cursor，并做安装后自检。
+- **隐私**：审计写入 JSON 前会脱敏进程命令行中的 token/key/password/Bearer 等敏感参数。
+
 ## v3.0 Agent-First 升级亮点
 - **零幻觉白名单执行与回滚引擎**：新增 `scripts/win-apply.ps1` 与 `scripts/android-apply.sh`（支持 `--list-actions` / `--dry-run` / `--rollback`），内置核心系统/支付包防误伤黑名单与断网自动回滚。
 - **硬核探针补全**：`scripts/win-audit.ps1` 新增真实 **Bufferbloat 负载延迟压测**、**VPN/代理虚拟网卡自动检测**、**Chrome/Edge 进程分类与重复广告拦截扩展扫描**。
@@ -70,4 +79,6 @@ MIT
 ## 一键安装全部 Skills（Claude Code / Codex / Gemini / Cursor）
 - **Windows (PowerShell)**：`powershell -NoProfile -ExecutionPolicy Bypass -File .\install-skills.ps1`
 - **macOS / Linux**：`bash ./install-skills.sh`
+- 安装器会把 `SKILL.md`、`scripts/`、`references/` 一起复制到目标 skill 目录；已存在的同名 skill 会先移动到 `_backup/<skill>-<时间戳>`，不会直接删除。
+- `-Target all` 覆盖 Claude Code、Codex/Agents、Gemini 与 Cursor；测试时可用 `-InstallRoot <临时目录>` 避免污染真实用户目录。
 - **v3.1 三端完全对称**：补齐 `scripts/mac-apply.sh`、`scripts/android-apply.ps1` 与共享 4 级核心包防误伤规则库 `references/android-protected-tiers.json`。
