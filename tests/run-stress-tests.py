@@ -295,6 +295,73 @@ def test_v3_render_report_html():
         html_cmp = out_cmp.read_text(encoding="utf-8")
         assert_true(r2.returncode == 0 and "优化前评分" in html_cmp and "优化后评分" in html_cmp and "改善" in html_cmp, "Renders Before/After visual HTML report cleanly")
 
+
+def test_v31_mac_apply_and_rollback():
+    print("10. v3.1 mac-apply.sh Whitelist, Path-Traversal Guard & Rollback")
+    script = ROOT / "scripts" / "mac-apply.sh"
+    r_syn = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    assert_true(r_syn.returncode == 0, "mac-apply.sh passes bash -n")
+
+    r_list = subprocess.run(["bash", str(script), "--list-actions"], capture_output=True, text=True)
+    jl = json.loads(r_list.stdout)
+    assert_true(r_list.returncode == 0 and len(jl["actions"]) == 4, "mac-apply.sh --list-actions returns 4 whitelisted actions")
+
+    r_os = subprocess.run(["bash", str(script), "--actions", "MAC-02"], capture_output=True, text=True)
+    assert_true(r_os.returncode != 0 and "unsupported_os" in r_os.stdout, "mac-apply.sh rejects non-Darwin host cleanly")
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        fake_home = td / "home"
+        la_dir = fake_home / "Library" / "LaunchAgents"
+        la_dir.mkdir(parents=True)
+        plist = la_dir / "com.demo.bloat.plist"
+        plist.write_text("<plist></plist>", encoding="utf-8")
+        bdir = td / "macbk"
+        env = os.environ.copy()
+        env["HOME"] = str(fake_home)
+        env["MOCK_MAC_DARWIN"] = "1"
+
+        r1 = subprocess.run(
+            ["bash", str(script), "--actions", "MAC-02,MAC-04", "--launch-agents", "../evil.plist,com.demo.bloat.plist", "--backup-dir", str(bdir)],
+            capture_output=True, text=True, env=env
+        )
+        j1 = json.loads(r1.stdout)
+        st = {(x.get("id"), x.get("agent")): x.get("status") for x in j1["results"]}
+        assert_true(st.get(("MAC-04", "../evil.plist")) == "rejected_must_be_user_plist_basename", "Rejects path traversal in LaunchAgent name")
+        assert_true(st.get(("MAC-04", "com.demo.bloat.plist")) == "applied" and not plist.exists(), "Disables user-approved LaunchAgent and moves backup")
+
+        r2 = subprocess.run(["bash", str(script), "--rollback", str(bdir / "rollback-manifest.json")], capture_output=True, text=True, env=env)
+        j2 = json.loads(r2.stdout)
+        assert_true(r2.returncode == 0 and j2["mode"] == "rollback" and plist.exists(), "mac-apply.sh --rollback restores disabled LaunchAgent plist")
+
+
+def test_v31_tier4_and_skill_integrity():
+    print("11. v3.1 Android 4-Tier Sentinel Ruleset, Skill Frontmatter & Cross-IDE Installers")
+    tf = ROOT / "references" / "android-protected-tiers.json"
+    td_obj = json.loads(tf.read_text(encoding="utf-8"))
+    exact = set(td_obj["tier4_hard_blocked_exact"])
+    for must_block in ("com.miui.home", "com.sec.android.app.launcher", "com.android.packageinstaller", "com.tencent.mm", "com.eg.android.AlipayGphone"):
+        assert_true(must_block in exact, f"Tier-4 ruleset protects {must_block}")
+
+    # Verify all .ps1 files in repo root + scripts/ are 100% pure ASCII
+    for ps1 in sorted(list((ROOT / "scripts").glob("*.ps1")) + list(ROOT.glob("*.ps1"))):
+        bad = [b for b in ps1.read_bytes() if b > 127]
+        assert_true(len(bad) == 0, f"{ps1.name} is 100% pure ASCII")
+
+    # Verify SKILL.md frontmatter & zero broken script references
+    for sk_dir in sorted((ROOT / "skills").iterdir()):
+        if not sk_dir.is_dir():
+            continue
+        sk_md = (sk_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert_true(sk_md.startswith("---"), f"{sk_dir.name}/SKILL.md has YAML frontmatter")
+        assert_true(f"name: {sk_dir.name}" in sk_md, f"{sk_dir.name}/SKILL.md frontmatter name matches directory")
+        for ref in set(re.findall(r"scripts/[a-zA-Z0-9_.-]+\.(?:ps1|sh|py)", sk_md)):
+            assert_true((ROOT / ref).exists(), f"{sk_dir.name}/SKILL.md referenced file exists: {ref}")
+
+    # Verify install-skills.sh --dry-run
+    ri = subprocess.run(["bash", str(ROOT / "install-skills.sh"), "--dry-run"], capture_output=True, text=True)
+    assert_true(ri.returncode == 0 and "win-boost" in ri.stdout and "android-boost" in ri.stdout and "mac-boost" in ri.stdout, "install-skills.sh --dry-run lists all 3 skills")
+
 if __name__ == "__main__":
     test_static_safety()
     test_bash_syntax()
@@ -305,4 +372,6 @@ if __name__ == "__main__":
     test_compare_audit()
     test_v3_android_apply_and_rollback()
     test_v3_render_report_html()
+    test_v31_mac_apply_and_rollback()
+    test_v31_tier4_and_skill_integrity()
     print("\nALL STRESS, SYNC & EDGE-CASE TESTS PASSED.")

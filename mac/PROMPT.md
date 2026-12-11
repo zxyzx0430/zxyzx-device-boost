@@ -67,4 +67,6 @@
 - 优化前后数值对比：如存在 `scripts/compare-audit.py`，在 Phase 3 复测生成 `after.json` 后直接运行 `python3 scripts/compare-audit.py before.json after.json` 自动生成精确的 Before/After 实测对比表（严禁口算或脑补提升百分比）。
 
 - **v3.0 可视化报告**：Phase 3 复测后可运行 `python3 scripts/render-report.py before.json after.json --out report.html` 生成带 0–100 评分与前后对比条的单文件离线 HTML 报告。
+
+- **v3.1 白名单执行与回滚引擎**：Phase 2 优先调用 `bash scripts/mac-apply.sh --list-actions` 查看动作，用户确认后用 `--actions MAC-01..MAC-04` 执行并生成 `rollback-manifest.json`（仅操作用户级缓存与 `~/Library/LaunchAgents/*.plist`，严禁触碰 SIP/FileVault/系统目录）；回滚执行 `bash scripts/mac-apply.sh --rollback <manifest路径>`。
 ````

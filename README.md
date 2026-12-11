@@ -65,3 +65,9 @@ MIT
 - **零幻觉白名单执行与回滚引擎**：新增 `scripts/win-apply.ps1` 与 `scripts/android-apply.sh`（支持 `--list-actions` / `--dry-run` / `--rollback`），内置核心系统/支付包防误伤黑名单与断网自动回滚。
 - **硬核探针补全**：`scripts/win-audit.ps1` 新增真实 **Bufferbloat 负载延迟压测**、**VPN/代理虚拟网卡自动检测**、**Chrome/Edge 进程分类与重复广告拦截扩展扫描**。
 - **零 Python 依赖对比 + 离线 HTML 报告**：新增原生 PowerShell 对比器 `scripts/compare-audit.ps1` 与单文件离线可视化报告生成器 `scripts/render-report.py`（0–100 评分 + Before/After 对比卡）。
+
+
+## 一键安装全部 Skills（Claude Code / Codex / Gemini / Cursor）
+- **Windows (PowerShell)**：`powershell -NoProfile -ExecutionPolicy Bypass -File .\install-skills.ps1`
+- **macOS / Linux**：`bash ./install-skills.sh`
+- **v3.1 三端完全对称**：补齐 `scripts/mac-apply.sh`、`scripts/android-apply.ps1` 与共享 4 级核心包防误伤规则库 `references/android-protected-tiers.json`。

@@ -11,17 +11,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run static safety, syntax, sync, apply/rollback & HTML report tests
+      - name: Run full v3.1 static safety, syntax, sync, apply/rollback, frontmatter & HTML tests
         run: python3 tests/run-stress-tests.py
 
   windows-powershell-live:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: PowerShell AST syntax validation (all 4 .ps1 scripts)
+      - name: PowerShell AST syntax validation (all 6 .ps1 scripts)
         shell: powershell
         run: |
-          foreach ($f in @("scripts/win-audit.ps1", "scripts/android-audit.ps1", "scripts/win-apply.ps1", "scripts/compare-audit.ps1")) {
+          foreach ($f in @("scripts/win-audit.ps1", "scripts/android-audit.ps1", "scripts/win-apply.ps1", "scripts/android-apply.ps1", "scripts/compare-audit.ps1", "install-skills.ps1")) {
             $err = $null
             [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$err) | Out-Null
             if ($err.Count -gt 0) {
@@ -30,7 +30,7 @@ jobs:
             }
             Write-Host "AST_OK: $f"
           }
-      - name: Run win-audit.ps1 + compare-audit.ps1 + win-apply.ps1 dry-run live smoke test
+      - name: Run v3.1 Windows live smoke tests (audit + compare + win-apply + android-apply + installer)
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File "scripts/win-audit.ps1" -Scenario balanced -SkipNetwork -OutFile "ci-before.json" | Out-Null
@@ -38,7 +38,10 @@ jobs:
           if ($j.meta.tool -ne "zxyzx-device-boost/win-audit") { exit 1 }
           if ($j.hardware_storage.status -ne "ok") { exit 1 }
           powershell -NoProfile -ExecutionPolicy Bypass -File "scripts/compare-audit.ps1" -Before "ci-before.json" -After "ci-before.json" | Out-Null
-          $act = powershell -NoProfile -ExecutionPolicy Bypass -File "scripts/win-apply.ps1" -ListActions | ConvertFrom-Json
-          if ($act.actions.Count -lt 5) { exit 1 }
+          $wa = powershell -NoProfile -ExecutionPolicy Bypass -File "scripts/win-apply.ps1" -ListActions | ConvertFrom-Json
+          if ($wa.actions.Count -lt 5) { exit 1 }
           powershell -NoProfile -ExecutionPolicy Bypass -File "scripts/win-apply.ps1" -ActionIds WIN-01,WIN-03 -DryRun | Out-Null
-          Write-Host "WIN_V3_LIVE_OK: duration_ms=$($j.meta.total_duration_ms), actions=$($act.actions.Count)"
+          $aa = powershell -NoProfile -ExecutionPolicy Bypass -File "scripts/android-apply.ps1" -ListActions | ConvertFrom-Json
+          if ($aa.actions.Count -lt 5) { exit 1 }
+          powershell -NoProfile -ExecutionPolicy Bypass -File "install-skills.ps1" -DryRun | Out-Null
+          Write-Host "WIN_V31_LIVE_OK: duration_ms=$($j.meta.total_duration_ms)"

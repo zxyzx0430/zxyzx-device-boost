@@ -61,17 +61,24 @@ adb_sh() {
   adb "${ADB_ARGS[@]}" shell "$@" 2>/dev/null | tr -d '\r'
 }
 
-# Core protection blocklist: NEVER allow disabling system/phone/SMS/payment/messaging cores
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TIER_FILE="${SCRIPT_DIR}/../references/android-protected-tiers.json"
+
+# 4-Tier Sentinel Core protection: NEVER allow disabling system/launcher/packageinstaller/payment cores
 is_protected_pkg() {
   local pkg="$1"
-  case "$pkg" in
-    android|com.android.systemui|com.android.phone|com.android.mms|com.android.settings|\
-    com.android.providers.*|com.android.server.*|com.android.telecom|com.android.dialer|\
-    com.google.android.gms|com.google.android.gsf|com.android.vending|\
-    com.tencent.mm|com.eg.android.AlipayGphone|com.unionpay|com.icbc|com.chinamworld.*)
-      return 0 ;;
-    *) return 1 ;;
-  esac
+  python3 - "$pkg" "$TIER_FILE" << 'PYCHK'
+import json, os, sys
+pkg, tf = sys.argv[1], sys.argv[2]
+exact = {"android","com.android.systemui","com.android.phone","com.android.mms","com.android.settings","com.android.packageinstaller","com.google.android.gms","com.tencent.mm","com.eg.android.AlipayGphone"}
+prefixes = ["com.android.providers.","com.android.server."]
+if os.path.exists(tf):
+    d = json.load(open(tf, encoding="utf-8"))
+    exact = set(d.get("tier4_hard_blocked_exact") or exact)
+    prefixes = list(d.get("tier4_hard_blocked_prefixes") or prefixes)
+blocked = (pkg in exact) or any(pkg.startswith(p) for p in prefixes)
+sys.exit(0 if blocked else 1)
+PYCHK
 }
 
 if [[ -n "$ROLLBACK" ]]; then

@@ -61,3 +61,4 @@ description: Safely diagnose and optimize Android phones via no-root ADB (USB or
 - **v3.0 零幻觉执行引擎与可视化报告（Agent 优先）**：
   - Phase 2 执行阶段优先调用仓库内置白名单引擎 `bash scripts/android-apply.sh --list-actions`，用户确认后传入 `--actions AND-01,AND-02`（内置核心系统/通话/支付包保护黑名单 + Private DNS 断网自动回滚 + 自动生成 `rollback-manifest.json`）；回滚只需 `bash scripts/android-apply.sh --rollback <manifest路径>`。
   - Phase 3 复测后运行 `python3 scripts/compare-audit.py before.json after.json` 生成数值对比表，并可运行 `python3 scripts/render-report.py before.json after.json --out report.html` 生成离线 HTML 体检/对比报告。
+- **v3.1 Windows 主机原生支持与 4-Tier 核心保护**：Windows 主机优先调用 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/android-apply.ps1 -ListActions`；双端统一读取 `references/android-protected-tiers.json` 强拦截各品牌桌面 Launcher、包安装器、通话短信与微信/支付宝等 Tier-4 核心包。
