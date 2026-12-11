@@ -101,4 +101,8 @@
 - **安全提醒**：验收完成后，主动提醒我按需关闭手机的「USB 调试 / 无线调试」开关。
 
 - 优化前后数值对比：如存在 `scripts/compare-audit.py`，在 Phase 3 复测生成 `after.json` 后直接运行 `python3 scripts/compare-audit.py before.json after.json` 自动生成精确的 Before/After 实测对比表（严禁口算或脑补提升百分比）。
+
+- **v3.0 零幻觉执行引擎与可视化报告（Agent 优先）**：
+  - Phase 2 执行阶段优先调用仓库内置白名单引擎 `bash scripts/android-apply.sh --list-actions`，用户确认后传入 `--actions AND-01,AND-02`（内置核心系统/通话/支付包保护黑名单 + Private DNS 断网自动回滚 + 自动生成 `rollback-manifest.json`）；回滚只需 `bash scripts/android-apply.sh --rollback <manifest路径>`。
+  - Phase 3 复测后运行 `python3 scripts/compare-audit.py before.json after.json` 生成数值对比表，并可运行 `python3 scripts/render-report.py before.json after.json --out report.html` 生成离线 HTML 体检/对比报告。
 ````

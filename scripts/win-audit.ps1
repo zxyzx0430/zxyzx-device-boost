@@ -14,6 +14,7 @@ param(
     [string]$OutFile = "",
 
     [switch]$SkipNetwork,
+    [switch]$SkipBufferbloat,
 
     [int]$PingCount = 5,
 
@@ -369,15 +370,69 @@ $probeNetwork = Invoke-SafeProbe -Name "network" -Block {
         $dnsStats = Get-StatsFromNumbers -Values ($dnsTimes.ToArray())
     }
 
+    $vpnAdapters = @($adapters | Where-Object {
+        $_.name -match "TUN|TAP|WireGuard|Clash|Mihomo|v2ray|VPN|Tailscale|ZeroTier|Wintun|Meta" -or
+        $_.description -match "TUN|TAP|WireGuard|Wintun|VPN|Virtual|Cisco AnyConnect|OpenVPN"
+    } | ForEach-Object { $_.name })
+
+    $sysProxyEnabled = $false
+    try {
+        $inet = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
+        if ($inet -and $inet.ProxyEnable -eq 1) { $sysProxyEnabled = $true }
+    } catch {}
+    $vpnProxyDetected = ($vpnAdapters.Count -gt 0 -or $sysProxyEnabled)
+
+    $bufferbloat = $null
+    if (-not $SkipNetwork -and -not $SkipBufferbloat) {
+        try {
+            $probeUrl = "https://speed.cloudflare.com/__down?bytes=4000000"
+            $wc = New-Object System.Net.WebClient
+            $wc.Headers.Add("User-Agent", "zxyzx-device-boost/3.0")
+            $dlTask = $wc.DownloadDataTaskAsync($probeUrl)
+            Start-Sleep -Milliseconds 250
+            $loadedGw = if ($gateway) { Measure-PingHost -Target $gateway -Count 4 -TimeoutMs $PingTimeoutMs } else { $null }
+            $loadedPub = Measure-PingHost -Target "223.5.5.5" -Count 4 -TimeoutMs $PingTimeoutMs
+            if ($loadedPub.received -eq 0) {
+                $loadedPub = Measure-PingHost -Target "1.1.1.1" -Count 4 -TimeoutMs $PingTimeoutMs
+            }
+            if (-not $dlTask.IsCompleted) { $wc.CancelAsync() }
+            $wc.Dispose()
+
+            $deltaPub = $null
+            if ($pingPublic -and $pingPublic.median_ms -ne $null -and $loadedPub -and $loadedPub.median_ms -ne $null) {
+                $deltaPub = [Math]::Round($loadedPub.median_ms - $pingPublic.median_ms, 1)
+            }
+            $grade = "unknown"
+            if ($deltaPub -ne $null) {
+                if ($deltaPub -lt 15) { $grade = "A" }
+                elseif ($deltaPub -lt 40) { $grade = "B" }
+                elseif ($deltaPub -lt 100) { $grade = "C" }
+                else { $grade = "D" }
+            }
+            $bufferbloat = [ordered]@{
+                loaded_ping_gateway = $loadedGw
+                loaded_ping_public  = $loadedPub
+                delta_public_ms     = $deltaPub
+                grade               = $grade
+            }
+        } catch {
+            $bufferbloat = [ordered]@{ status = "unavailable"; error = $_.Exception.Message }
+        }
+    }
+
     return [ordered]@{
-        active_adapters        = $adapters
-        default_gateway        = $gateway
+        active_adapters         = $adapters
+        default_gateway         = $gateway
         fast_ethernet_100m_trap = $fastEthernetTrap
-        wifi                   = $wifiInfo
-        network_tests_skipped  = [bool]$SkipNetwork
-        ping_gateway           = $pingGateway
-        ping_public            = $pingPublic
-        dns_latency_ms         = $dnsStats
+        vpn_proxy_detected      = $vpnProxyDetected
+        vpn_adapters            = $vpnAdapters
+        system_proxy_enabled    = $sysProxyEnabled
+        wifi                    = $wifiInfo
+        network_tests_skipped   = [bool]$SkipNetwork
+        ping_gateway            = $pingGateway
+        ping_public             = $pingPublic
+        dns_latency_ms          = $dnsStats
+        bufferbloat             = $bufferbloat
     }
 }
 
@@ -410,11 +465,57 @@ $probeBrowsers = Invoke-SafeProbe -Name "browsers" -Block {
                 }
             }
         }
+        $procBreakdown = [ordered]@{ browser = 0; gpu_process = 0; renderer = 0; utility = 0; other = 0 }
+        try {
+            $cimProcs = @(Get-CimInstance Win32_Process -Filter ("Name='" + $t.proc + ".exe'") -ErrorAction SilentlyContinue)
+            foreach ($cp in $cimProcs) {
+                $cl = [string]$cp.CommandLine
+                if ($cl -match "--type=gpu-process") { $procBreakdown.gpu_process++ }
+                elseif ($cl -match "--type=renderer") { $procBreakdown.renderer++ }
+                elseif ($cl -match "--type=utility") { $procBreakdown.utility++ }
+                elseif (-not ($cl -match "--type=")) { $procBreakdown.browser++ }
+                else { $procBreakdown.other++ }
+            }
+        } catch {}
+
+        $extNames = New-Object System.Collections.Generic.List[string]
+        $adblockMatches = New-Object System.Collections.Generic.List[string]
+        $extRoot = Join-Path $t.userData "Default\Extensions"
+        if (Test-Path -LiteralPath $extRoot) {
+            try {
+                Get-ChildItem -LiteralPath $extRoot -Directory -ErrorAction SilentlyContinue | Select-Object -First 60 | ForEach-Object {
+                    $verDir = Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+                    if ($verDir) {
+                        $mf = Join-Path $verDir.FullName "manifest.json"
+                        if (Test-Path -LiteralPath $mf) {
+                            try {
+                                $mObj = Get-Content -LiteralPath $mf -Raw -Encoding UTF8 | ConvertFrom-Json
+                                $n = [string]$mObj.name
+                                if ($n -and $n -notmatch "^__MSG_") {
+                                    $extNames.Add($n)
+                                    if ($n -match "AdBlock|Adblock|uBlock|AdGuard|Ghostery|Privacy Badger") {
+                                        $adblockMatches.Add($n)
+                                    }
+                                } else {
+                                    $extNames.Add($_.Name)
+                                }
+                            } catch {}
+                        }
+                    }
+                }
+            } catch {}
+        }
+
         $result[$t.key] = [ordered]@{
-            process_count = $ps.Count
-            total_ws_mb   = $totalWsMB
-            total_priv_mb = $totalPrivMB
-            caches_mb     = $caches
+            process_count          = $ps.Count
+            process_breakdown      = $procBreakdown
+            total_ws_mb            = $totalWsMB
+            total_priv_mb          = $totalPrivMB
+            caches_mb              = $caches
+            installed_extensions   = $extNames.Count
+            extension_sample       = @($extNames | Select-Object -First 20)
+            adblockers_detected    = @($adblockMatches)
+            duplicate_adblock_warn = ($adblockMatches.Count -ge 2)
         }
     }
     return $result
@@ -512,7 +613,7 @@ $swTotal.Stop()
 $report = [ordered]@{
     meta = [ordered]@{
         tool              = "zxyzx-device-boost/win-audit"
-        version           = "2.0.0"
+        version           = "3.0.0"
         timestamp         = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ssK")
         ps_version        = $PSVersionTable.PSVersion.ToString()
         is_admin          = $isAdmin
@@ -523,6 +624,9 @@ $report = [ordered]@{
         triggered = ($safetyAlerts.Count -gt 0)
         alerts    = $safetyAlerts
     }
+    admin_required_notes = @(
+        if (-not $isAdmin) { "Running as standard user: System GPU EventLog count and some USB power-management checks may be restricted; all core probes remain valid." }
+    )
     hardware_storage = $probeHardware
     network          = $probeNetwork
     browsers         = $probeBrowsers

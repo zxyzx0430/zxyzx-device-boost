@@ -108,4 +108,8 @@
 再次给出带 `-ExecutionPolicy Bypass` 的 `Rollback-PCOpt.ps1` 完整命令。
 
 - 优化前后数值对比：如存在 `scripts/compare-audit.py`，在 Phase 3 复测生成 `after.json` 后直接运行 `python3 scripts/compare-audit.py before.json after.json` 自动生成精确的 Before/After 实测对比表（严禁口算或脑补提升百分比）。
+
+- **v3.0 零幻觉执行引擎与可视化报告（Agent 优先）**：
+  - Phase 2 执行阶段优先调用仓库内置白名单引擎 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-apply.ps1 -ListActions` 查看可执行动作，用户逐项勾选后使用 `-ActionIds WIN-01,WIN-03` 执行（自动备份 `rollback-manifest.json` + 断网自动回滚），严禁临场手写高危注册表脚本；如需回滚，直接运行 `-Rollback <manifest路径>`。
+  - Phase 3 复测对比支持双轨：优先运行 `scripts/compare-audit.ps1 -Before before.json -After after.json`（零 Python 依赖）或 `python3 scripts/compare-audit.py before.json after.json`，并可选运行 `python3 scripts/render-report.py before.json after.json --out report.html` 生成单文件离线可视化对比报告。
 ````

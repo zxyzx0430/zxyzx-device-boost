@@ -195,6 +195,106 @@ def test_compare_audit():
         assert_true(rx.returncode == 2, "Rejects cross-platform JSON mismatch with exit code 2")
 
 
+
+def test_v3_android_apply_and_rollback():
+    print("8. v3.0 android-apply.sh Whitelist, Core-Package Guard, DNS Watchdog & Rollback")
+    script = ROOT / "scripts" / "android-apply.sh"
+    r_syn = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    assert_true(r_syn.returncode == 0, "android-apply.sh passes bash -n")
+
+    r_list = subprocess.run(["bash", str(script), "--list-actions"], capture_output=True, text=True)
+    j_list = json.loads(r_list.stdout)
+    assert_true(r_list.returncode == 0 and len(j_list["actions"]) == 5, "android-apply.sh --list-actions returns 5 whitelisted actions")
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        fake_bin = td / "bin"
+        fake_bin.mkdir()
+        log_file = td / "adb.log"
+        adb_mock = fake_bin / "adb"
+        adb_mock.write_text(f"""#!/usr/bin/env bash
+echo "$@" >> "{log_file}"
+cmd="$*"
+if [[ "$cmd" == *"settings get global window_animation_scale"* ]]; then echo "1.0"; exit 0; fi
+if [[ "$cmd" == *"settings get global transition_animation_scale"* ]]; then echo "1.0"; exit 0; fi
+if [[ "$cmd" == *"settings get global animator_duration_scale"* ]]; then echo "1.0"; exit 0; fi
+if [[ "$cmd" == *"settings get global private_dns_mode"* ]]; then echo "opportunistic"; exit 0; fi
+if [[ "$cmd" == *"settings get global private_dns_specifier"* ]]; then echo "null"; exit 0; fi
+if [[ "$cmd" == *"ping -c 2 -W 2 223.5.5.5"* ]]; then
+  if [[ "${{MOCK_PING_FAIL:-0}}" == "1" ]]; then exit 1; else echo "64 bytes from 223.5.5.5: icmp_seq=1 ttl=54 time=21.0 ms"; exit 0; fi
+fi
+exit 0
+""", encoding="utf-8")
+        adb_mock.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env['PATH']}"
+
+        # Test apply + core package blocklist (WeChat & SystemUI must be blocked, bloat allowed)
+        bdir = td / "bk1"
+        r1 = subprocess.run(
+            ["bash", str(script), "--actions", "AND-01,AND-04", "--packages", "com.tencent.mm,com.android.systemui,com.bloat.demo", "--backup-dir", str(bdir)],
+            capture_output=True, text=True, env=env
+        )
+        j1 = json.loads(r1.stdout)
+        statuses = {(x.get("id"), x.get("package")): x.get("status") for x in j1["results"]}
+        assert_true(statuses.get(("AND-04", "com.tencent.mm")) == "blocked_core_package", "Blocks disabling WeChat (com.tencent.mm)")
+        assert_true(statuses.get(("AND-04", "com.android.systemui")) == "blocked_core_package", "Blocks disabling SystemUI")
+        assert_true(statuses.get(("AND-04", "com.bloat.demo")) == "applied", "Allows disabling user-approved non-core package")
+        assert_true((bdir / "rollback-manifest.json").exists(), "Writes rollback-manifest.json on apply")
+
+        # Test DNS watchdog auto-rollback when ping fails
+        env_fail = env.copy()
+        env_fail["MOCK_PING_FAIL"] = "1"
+        bdir2 = td / "bk2"
+        r2 = subprocess.run(
+            ["bash", str(script), "--actions", "AND-05", "--dns-mode", "hostname", "--dns-host", "bad.dns.test", "--backup-dir", str(bdir2)],
+            capture_output=True, text=True, env=env_fail
+        )
+        j2 = json.loads(r2.stdout)
+        assert_true(j2["results"][0]["status"] == "rolled_back_auto", "Private DNS triggers instant auto-rollback when ping fails")
+
+        # Test rollback mode
+        r3 = subprocess.run(
+            ["bash", str(script), "--rollback", str(bdir / "rollback-manifest.json")],
+            capture_output=True, text=True, env=env
+        )
+        j3 = json.loads(r3.stdout)
+        assert_true(r3.returncode == 0 and j3["mode"] == "rollback" and any(x.get("package") == "com.bloat.demo" for x in j3["restored"]), "Rollback restores animation scales and re-enables disabled packages")
+
+
+def test_v3_render_report_html():
+    print("9. v3.0 Offline Visual HTML Report Generator (render-report.py)")
+    rr = ROOT / "scripts" / "render-report.py"
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        wb = {
+            "meta": {"tool": "zxyzx-device-boost/win-audit", "scenario": "balanced", "timestamp": "2026-12-11T10:00:00+08:00"},
+            "safety_stop": {"triggered": False, "alerts": []},
+            "hardware_storage": {"data": {"ram_used_pct": 82.0, "ram_free_gb": 2.9, "process_count": 230, "fast_startup_warn": True, "uptime_hours": 240.0, "gpus_and_displays": [{"name": "RTX", "current_refresh_hz": 60, "max_refresh_hz": 165, "stuck_at_60hz_warn": True}]}},
+            "network": {"data": {"vpn_proxy_detected": True, "ping_gateway": {"median_ms": 5.0}, "ping_public": {"median_ms": 31.0}, "dns_latency_ms": {"median_ms": 48.0}, "bufferbloat": {"delta_public_ms": 62.0, "grade": "C"}}},
+            "browsers": {"data": {"chrome": {"total_ws_mb": 2650.0, "duplicate_adblock_warn": True}}},
+            "startup_tasks": {"data": {"run_keys": [1, 2, 3, 4], "startup_folders": [1], "non_ms_tasks": [1, 2]}},
+            "storage_pagefile": {"data": {"user_temp_mb": 1950.0}},
+        }
+        wa = {
+            "meta": {"tool": "zxyzx-device-boost/win-audit", "scenario": "balanced", "timestamp": "2026-12-11T10:25:00+08:00"},
+            "safety_stop": {"triggered": False, "alerts": []},
+            "hardware_storage": {"data": {"ram_used_pct": 54.0, "ram_free_gb": 7.4, "process_count": 168, "fast_startup_warn": False, "uptime_hours": 0.4, "gpus_and_displays": [{"name": "RTX", "current_refresh_hz": 165, "max_refresh_hz": 165, "stuck_at_60hz_warn": False}]}},
+            "network": {"data": {"vpn_proxy_detected": False, "ping_gateway": {"median_ms": 1.8}, "ping_public": {"median_ms": 20.5}, "dns_latency_ms": {"median_ms": 14.0}, "bufferbloat": {"delta_public_ms": 11.0, "grade": "A"}}},
+            "browsers": {"data": {"chrome": {"total_ws_mb": 1320.0, "duplicate_adblock_warn": False}}},
+            "startup_tasks": {"data": {"run_keys": [1], "startup_folders": [], "non_ms_tasks": [1]}},
+            "storage_pagefile": {"data": {"user_temp_mb": 45.0}},
+        }
+        (td / "b.json").write_text(json.dumps(wb), encoding="utf-8")
+        (td / "a.json").write_text(json.dumps(wa), encoding="utf-8")
+        out_audit = td / "audit.html"
+        out_cmp = td / "cmp.html"
+        r1 = subprocess.run([sys.executable, str(rr), str(td / "b.json"), "--out", str(out_audit)], capture_output=True, text=True)
+        assert_true(r1.returncode == 0 and out_audit.exists() and "设备健康总分" in out_audit.read_text(encoding="utf-8"), "Renders audit-only offline HTML report cleanly")
+        r2 = subprocess.run([sys.executable, str(rr), str(td / "b.json"), str(td / "a.json"), "--out", str(out_cmp)], capture_output=True, text=True)
+        html_cmp = out_cmp.read_text(encoding="utf-8")
+        assert_true(r2.returncode == 0 and "优化前评分" in html_cmp and "优化后评分" in html_cmp and "改善" in html_cmp, "Renders Before/After visual HTML report cleanly")
+
 if __name__ == "__main__":
     test_static_safety()
     test_bash_syntax()
@@ -203,4 +303,6 @@ if __name__ == "__main__":
     test_mac_sh_non_darwin()
     test_ps1_pure_ascii()
     test_compare_audit()
+    test_v3_android_apply_and_rollback()
+    test_v3_render_report_html()
     print("\nALL STRESS, SYNC & EDGE-CASE TESTS PASSED.")
