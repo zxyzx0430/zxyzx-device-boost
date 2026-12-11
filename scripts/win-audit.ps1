@@ -227,15 +227,24 @@ $probeHardware = Invoke-SafeProbe -Name "hardware_storage" -Block {
         })
     } catch {}
 
-    $gpuErrors7d = $null
+    $gpuErrors7d = 0
     try {
         $since = (Get-Date).AddDays(-7)
-        $evts = @(Get-WinEvent -FilterHashtable @{ LogName = "System"; StartTime = $since } -ErrorAction Stop |
-            Where-Object { $_.ProviderName -match "nvlddmkm|amdkmdag|igfx|Display|dxgkrnl" -and $_.Level -le 3 })
+        $evts = @(Get-WinEvent -FilterHashtable @{ LogName = "System"; StartTime = $since; Level = 1,2,3; ProviderName = @("nvlddmkm","amdkmdag","igfx","Display","dxgkrnl") } -MaxEvents 200 -ErrorAction Stop)
         $gpuErrors7d = $evts.Count
     } catch {
-        $gpuErrors7d = "restricted"
+        if ($_.Exception.Message -match "No events were found|找不到") {
+            $gpuErrors7d = 0
+        } else {
+            $gpuErrors7d = "restricted"
+        }
     }
+
+    $powerPlan = $null
+    try {
+        $pp = (& powercfg /getactivescheme 2>$null) -join " "
+        if ($pp) { $powerPlan = $pp.Trim() }
+    } catch {}
 
     $procs = @(Get-Process)
     $topMem = @($procs | Sort-Object WorkingSet64 -Descending | Select-Object -First 10 | ForEach-Object {
@@ -273,6 +282,7 @@ $probeHardware = Invoke-SafeProbe -Name "hardware_storage" -Block {
         logical_disks       = $disks
         physical_disks      = $physicalDisks
         pnp_error_devices   = $pnpErrors
+        active_power_plan   = $powerPlan
         gpu_error_events_7d = $gpuErrors7d
         process_count       = $procs.Count
         top_mem_processes   = $topMem
@@ -523,10 +533,14 @@ $report = [ordered]@{
 
 $json = $report | ConvertTo-Json -Depth 8
 if ($OutFile) {
-    $parent = Split-Path -Parent $OutFile
+    $resolvedOut = [Environment]::ExpandEnvironmentVariables($OutFile)
+    if (-not [System.IO.Path]::IsPathRooted($resolvedOut)) {
+        $resolvedOut = Join-Path (Get-Location).Path $resolvedOut
+    }
+    $parent = Split-Path -Parent $resolvedOut
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
-    [System.IO.File]::WriteAllText($OutFile, $json, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($resolvedOut, $json, [System.Text.UTF8Encoding]::new($false))
 }
 Write-Output $json

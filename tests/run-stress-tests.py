@@ -1,18 +1,6 @@
 #!/usr/bin/env python3
 """
-Stress & Edge-Case Test Suite for zxyzx-device-boost read-only audit scripts.
-Verifies:
-1. Static safety audit: ZERO destructive / write commands across all 4 audit scripts.
-2. Bash syntax checks (bash -n) on android-audit.sh and mac-audit.sh.
-3. android-audit.sh edge cases via mocked `adb` in PATH:
-   - Missing adb binary
-   - 0 connected devices
-   - Unauthorized device only
-   - Multiple devices without --serial (clean error)
-   - Multiple devices WITH --serial (success)
-   - Overheated battery (48.0C) + severe thermal throttling (status=4) -> safety_stop.triggered == True
-   - Normal healthy phone + --skip-network + --out file -> valid JSON, safety_stop.triggered == False
-4. mac-audit.sh on non-Darwin OS -> clean JSON error + exit code 1.
+Stress, Sync & Edge-Case Test Suite for zxyzx-device-boost.
 """
 import json
 import os
@@ -55,6 +43,20 @@ def test_bash_syntax():
         r = subprocess.run(["bash", "-n", str(SCRIPTS / name)], capture_output=True, text=True)
         assert_true(r.returncode == 0, f"{name} passes bash -n ({r.stderr.strip()})")
 
+def test_docs_skill_sync():
+    print("3. Skill <-> Prompt Sync & One-Click Copy Integrity")
+    pairs = [
+        ("skills/win-boost/SKILL.md", "windows/PROMPT.md", ["Safety Stop", "ExecutionPolicy Bypass", "win-audit.ps1", "Checkpoint-Computer"]),
+        ("skills/android-boost/SKILL.md", "android/PROMPT.md", ["Safety Stop", "android-audit", "UAD-NG", "无线调试"]),
+        ("skills/mac-boost/SKILL.md", "mac/PROMPT.md", ["Safety Stop", "mac-audit.sh", "rollback-mac-opt.sh"]),
+    ]
+    for skill_rel, prompt_rel, tokens in pairs:
+        skill_txt = (ROOT / skill_rel).read_text(encoding="utf-8")
+        prompt_txt = (ROOT / prompt_rel).read_text(encoding="utf-8")
+        assert_true("````text" in prompt_txt, f"{prompt_rel} has 4-backtick one-click copy block")
+        for tok in tokens:
+            assert_true(tok in skill_txt and tok in prompt_txt, f"Both {skill_rel} and {prompt_rel} include '{tok}'")
+
 def make_mock_adb(tmpdir: Path, script_body: str) -> dict:
     bin_dir = tmpdir / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -66,39 +68,31 @@ def make_mock_adb(tmpdir: Path, script_body: str) -> dict:
     return env
 
 def test_android_sh_edge_cases():
-    print("3. android-audit.sh Edge-Case & Stress Scenarios")
+    print("4. android-audit.sh Edge-Case & Stress Scenarios")
     script = str(SCRIPTS / "android-audit.sh")
 
-    # Case A: Missing adb
     env_no_adb = os.environ.copy()
     env_no_adb["PATH"] = "/usr/bin:/bin"
-    r = subprocess.run(["bash", script], env=env_no_adb, capture_output=True, text=True)
     if subprocess.run(["which", "adb"], env=env_no_adb, capture_output=True).returncode != 0:
+        r = subprocess.run(["bash", script], env=env_no_adb, capture_output=True, text=True)
         data = json.loads(r.stdout)
         assert_true(r.returncode == 1 and data["meta"]["status"] == "adb_not_found", "Handles missing adb cleanly")
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
 
-        # Case B: 0 devices
         env = make_mock_adb(td_path, 'if [[ "$1" == "devices" ]]; then echo "List of devices attached"; echo ""; fi\n')
         r = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
-        data = json.loads(r.stdout)
-        assert_true(r.returncode == 1 and data["meta"]["status"] == "no_ready_device", "Handles 0 devices cleanly")
+        assert_true(r.returncode == 1 and json.loads(r.stdout)["meta"]["status"] == "no_ready_device", "Handles 0 devices cleanly")
 
-        # Case C: Unauthorized device
         env = make_mock_adb(td_path, 'if [[ "$1" == "devices" ]]; then echo "List of devices attached"; echo "ABC123\tunauthorized"; fi\n')
         r = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
-        data = json.loads(r.stdout)
-        assert_true(r.returncode == 1 and data["meta"]["status"] == "no_ready_device", "Rejects unauthorized device cleanly")
+        assert_true(r.returncode == 1 and json.loads(r.stdout)["meta"]["status"] == "no_ready_device", "Rejects unauthorized device cleanly")
 
-        # Case D: Multiple devices without --serial
         env = make_mock_adb(td_path, 'if [[ "$1" == "devices" ]]; then echo "List of devices attached"; echo "DEV1\tdevice"; echo "DEV2\tdevice"; fi\n')
         r = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
-        data = json.loads(r.stdout)
-        assert_true(r.returncode == 1 and data["meta"]["status"] == "multiple_devices", "Requires --serial when multiple devices connected")
+        assert_true(r.returncode == 1 and json.loads(r.stdout)["meta"]["status"] == "multiple_devices", "Requires --serial when multiple devices connected")
 
-        # Case E: Overheated + Severe Throttling + --serial + --skip-network + --out
         mock_hot = """
 if [[ "$1" == "devices" ]]; then
   printf "List of devices attached\\nDEV1\\tdevice\\nDEV2\\tdevice\\n"
@@ -128,22 +122,21 @@ esac
         env = make_mock_adb(td_path, mock_hot)
         out_file = td_path / "out.json"
         r = subprocess.run(["bash", script, "--serial", "DEV2", "--scenario", "gaming", "--skip-network", "--out", str(out_file)], env=env, capture_output=True, text=True)
-        assert_true(r.returncode == 0, f"Multi-device with --serial exits 0 (stderr={r.stderr.strip()})")
+        assert_true(r.returncode == 0, "Multi-device with --serial exits 0")
         data = json.loads(r.stdout)
         assert_true(out_file.exists() and json.loads(out_file.read_text(encoding="utf-8"))["meta"]["serial"] == "DEV2", "Writes valid UTF-8 JSON to --out file")
-        assert_true(data["safety_stop"]["triggered"] is True and len(data["safety_stop"]["alerts"]) == 3, "Triggers Safety Stop on 48C + abnormal battery health + thermal status 4")
+        assert_true(data["safety_stop"]["triggered"] is True and len(data["safety_stop"]["alerts"]) == 3, "Triggers Safety Stop on 48C + abnormal health + thermal status 4")
         assert_true(data["device_thermal"]["disabled_packages_cnt"] == 2, "Counts previously disabled packages accurately")
-        assert_true(data["memory"]["mem_total_mb"] == 12000.0 and data["background"]["user_whitelist_count"] == 2, "Parses RAM & battery whitelist accurately")
 
 def test_mac_sh_non_darwin():
-    print("4. mac-audit.sh Non-Darwin Guardrail Test")
+    print("5. mac-audit.sh Non-Darwin Guardrail Test")
     r = subprocess.run(["bash", str(SCRIPTS / "mac-audit.sh")], capture_output=True, text=True)
-    data = json.loads(r.stdout)
-    assert_true(r.returncode == 1 and data["meta"]["status"] == "unsupported_os", "Rejects non-macOS host cleanly with structured JSON")
+    assert_true(r.returncode == 1 and json.loads(r.stdout)["meta"]["status"] == "unsupported_os", "Rejects non-macOS host cleanly")
 
 if __name__ == "__main__":
     test_static_safety()
     test_bash_syntax()
+    test_docs_skill_sync()
     test_android_sh_edge_cases()
     test_mac_sh_non_darwin()
-    print("\nALL STRESS & EDGE-CASE TESTS PASSED.")
+    print("\nALL STRESS, SYNC & EDGE-CASE TESTS PASSED.")

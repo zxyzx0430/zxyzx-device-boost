@@ -1,0 +1,40 @@
+name: Device Boost CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-stress-and-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run static safety, syntax, sync & mock edge-case tests
+        run: python3 tests/run-stress-tests.py
+
+  windows-powershell-live:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: PowerShell AST syntax validation
+        shell: powershell
+        run: |
+          foreach ($f in @("scripts/win-audit.ps1", "scripts/android-audit.ps1")) {
+            $err = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$err) | Out-Null
+            if ($err.Count -gt 0) {
+              $err | ForEach-Object { Write-Error $_.Message }
+              exit 1
+            }
+            Write-Host "AST_OK: $f"
+          }
+      - name: Run win-audit.ps1 live read-only smoke test
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File "scripts/win-audit.ps1" -Scenario balanced -SkipNetwork -OutFile "ci-win-audit.json" | Out-Null
+          $j = Get-Content "ci-win-audit.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($j.meta.tool -ne "zxyzx-device-boost/win-audit") { exit 1 }
+          if ($j.hardware_storage.status -ne "ok") { exit 1 }
+          Write-Host "WIN_AUDIT_OK: duration_ms=$($j.meta.total_duration_ms), hw_ms=$($j.hardware_storage.duration_ms)"

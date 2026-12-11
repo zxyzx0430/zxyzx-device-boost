@@ -28,7 +28,15 @@ function Emit-AndExit {
     param($Obj, [int]$Code = 0)
     $json = $Obj | ConvertTo-Json -Depth 8
     if ($OutFile) {
-        [System.IO.File]::WriteAllText($OutFile, $json, [System.Text.UTF8Encoding]::new($false))
+        $resolvedOut = [Environment]::ExpandEnvironmentVariables($OutFile)
+        if (-not [System.IO.Path]::IsPathRooted($resolvedOut)) {
+            $resolvedOut = Join-Path (Get-Location).Path $resolvedOut
+        }
+        $parent = Split-Path -Parent $resolvedOut
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        [System.IO.File]::WriteAllText($resolvedOut, $json, [System.Text.UTF8Encoding]::new($false))
     }
     Write-Output $json
     exit $Code
