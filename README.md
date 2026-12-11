@@ -1,4 +1,4 @@
-# zxyzx-device-opt
+# zxyzx-device-boost
 
 面向 **Windows 10 / 11** 与 **Android（免 Root / ADB）** 的「先只读体检、后分级确认、全程可一键回滚」设备性能优化提示词仓库。
 
